@@ -1,0 +1,15 @@
+target/
+node_modules/
+dist/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+apps/studio/dist/
+apps/studio/src-tauri/target/
+sidecar/neural/.venv/
+exports/
+*.mp4
+*.mov
+*.mkv
+!fixtures/*.mp4

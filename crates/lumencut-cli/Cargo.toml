@@ -1,0 +1,20 @@
+[package]
+name = "lumencut-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lumencut"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+dirs.workspace = true
+lumencut-scene = { path = "../lumencut-scene" }
+lumencut-audio = { path = "../lumencut-audio" }
+lumencut-engine = { path = "../lumencut-engine" }
+lumencut-mcp = { path = "../lumencut-mcp" }

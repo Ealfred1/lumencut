@@ -1,0 +1,606 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RationalTime {
+    pub value: f64,
+    pub rate: f64,
+}
+
+impl RationalTime {
+    pub fn new(value: f64, rate: f64) -> Self {
+        Self { value, rate }
+    }
+
+    pub fn from_seconds(seconds: f64, rate: f64) -> Self {
+        Self {
+            value: (seconds * rate).round(),
+            rate,
+        }
+    }
+
+    pub fn to_seconds(self) -> f64 {
+        if self.rate <= 0.0 {
+            0.0
+        } else {
+            self.value / self.rate
+        }
+    }
+
+    pub fn to_frames(self) -> i64 {
+        self.value.round() as i64
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TimeRange {
+    pub start_time: RationalTime,
+    pub duration: RationalTime,
+}
+
+impl TimeRange {
+    pub fn from_seconds(start_s: f64, duration_s: f64, rate: f64) -> Self {
+        Self {
+            start_time: RationalTime::from_seconds(start_s, rate),
+            duration: RationalTime::from_seconds(duration_s, rate),
+        }
+    }
+
+    pub fn end_seconds(self) -> f64 {
+        self.start_time.to_seconds() + self.duration.to_seconds()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorSpace {
+    AcesCct,
+    AcesCg,
+    DaVinciIntermediate,
+    Rec709,
+    Rec2100Pq,
+    Hlg,
+    DisplayP3,
+    Srgb,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaAsset {
+    pub id: String,
+    pub name: String,
+    pub source_path: String,
+    pub proxy_path: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub duration_s: f64,
+    pub bit_depth: u8,
+    pub codec: String,
+    pub color_primaries: String,
+    pub has_audio: bool,
+    pub is_reference: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackKind {
+    Video,
+    Graphics,
+    Captions,
+    Audio,
+    MusicStem,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Transform2D {
+    pub x: f32,
+    pub y: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+    pub rotation_deg: f32,
+    pub opacity: f32,
+}
+
+impl Default for Transform2D {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation_deg: 0.0,
+            opacity: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeedPoint {
+    pub time_s: f64,
+    pub speed: f32,
+    pub ease: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorNodeKind {
+    PrimaryWheels,
+    Cdl,
+    SplineCurves,
+    ColorSlice,
+    HslQualifier,
+    PowerWindow,
+    Lut3D,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColorNode {
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
+    pub kind: ColorNodeKind,
+    pub lift: [f32; 3],
+    pub gamma: [f32; 3],
+    pub gain: [f32; 3],
+    pub offset: [f32; 3],
+    pub exposure_stops: f32,
+    pub contrast: f32,
+    pub pivot: f32,
+    pub temperature_k: f32,
+    pub tint: f32,
+    pub saturation: f32,
+    pub highlight_rolloff: f32,
+    pub cdl_slope: [f32; 3],
+    pub cdl_offset: [f32; 3],
+    pub cdl_power: [f32; 3],
+    pub lut_path: Option<String>,
+    pub lut_intensity: f32,
+    pub mask_id: Option<String>,
+}
+
+impl ColorNode {
+    pub fn primary_default(label: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            label: label.into(),
+            enabled: true,
+            kind: ColorNodeKind::PrimaryWheels,
+            lift: [0.0, 0.0, 0.0],
+            gamma: [0.0, 0.0, 0.0],
+            gain: [1.0, 1.0, 1.0],
+            offset: [0.0, 0.0, 0.0],
+            exposure_stops: 0.0,
+            contrast: 1.0,
+            pivot: 0.435,
+            temperature_k: 6500.0,
+            tint: 0.0,
+            saturation: 1.0,
+            highlight_rolloff: 0.15,
+            cdl_slope: [1.0, 1.0, 1.0],
+            cdl_offset: [0.0, 0.0, 0.0],
+            cdl_power: [1.0, 1.0, 1.0],
+            lut_path: None,
+            lut_intensity: 1.0,
+            mask_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColorDag {
+    pub ocio_idt: String,
+    pub working_space: ColorSpace,
+    pub nodes: Vec<ColorNode>,
+    pub ocio_odt: String,
+}
+
+impl Default for ColorDag {
+    fn default() -> Self {
+        Self {
+            ocio_idt: "Rec.709".to_string(),
+            working_space: ColorSpace::AcesCct,
+            nodes: vec![ColorNode::primary_default("Primary Balance")],
+            ocio_odt: "Rec.709".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VirtualLightKind {
+    Directional,
+    Point,
+    Spot,
+    Rim,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VirtualLight {
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
+    pub kind: VirtualLightKind,
+    /// Normalized screen-space + depth coordinates: x,y in [0..1], z in [0.1..2.0]
+    pub position: [f32; 3],
+    pub direction: [f32; 3],
+    pub color_kelvin: f32,
+    pub color_rgb: [f32; 3],
+    pub intensity: f32,
+    pub radius: f32,
+    pub falloff: f32,
+    pub ambient_fill: f32,
+    pub mask_id: Option<String>,
+}
+
+impl VirtualLight {
+    pub fn key_light_default() -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            label: "Warm Key Light".to_string(),
+            enabled: true,
+            kind: VirtualLightKind::Point,
+            position: [0.28, 0.25, 0.65],
+            direction: [0.4, 0.3, -0.86],
+            color_kelvin: 4200.0,
+            color_rgb: [1.0, 0.84, 0.66],
+            intensity: 0.75,
+            radius: 0.55,
+            falloff: 1.4,
+            ambient_fill: 0.08,
+            mask_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShaderEffectKind {
+    Halation,
+    FilmGrain,
+    Glow,
+    PaperTear,
+    Halftone,
+    ChromaticAberration,
+    Vignette,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShaderEffect {
+    pub id: String,
+    pub enabled: bool,
+    pub kind: ShaderEffectKind,
+    pub intensity: f32,
+    pub params: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphicLayerKind {
+    KineticCaption,
+    SvgVector,
+    CutoutSticker,
+    MotionTemplate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SafeZonePreset {
+    None,
+    TikTok9x16,
+    Reels9x16,
+    YouTube16x9,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphicLayer {
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
+    pub kind: GraphicLayerKind,
+    pub start_s: f64,
+    pub duration_s: f64,
+    pub z_index: i32,
+    pub behind_subject: bool,
+    pub x_norm: f32,
+    pub y_norm: f32,
+    pub scale: f32,
+    pub rotation_deg: f32,
+    pub opacity: f32,
+    pub text: Option<String>,
+    pub font_family: Option<String>,
+    pub font_size_px: f32,
+    pub color_hex: String,
+    pub accent_hex: String,
+    pub asset_path: Option<String>,
+    pub animation_preset: String,
+    pub safe_zone: SafeZonePreset,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SpatialVfxDag {
+    pub depth_normal_cache_id: Option<String>,
+    pub subject_mask_id: Option<String>,
+    pub relight_lights: Vec<VirtualLight>,
+    pub shader_fx: Vec<ShaderEffect>,
+    pub graphic_layers: Vec<GraphicLayer>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Clip {
+    pub id: String,
+    pub name: String,
+    pub media_asset_id: String,
+    pub source_range: TimeRange,
+    pub timeline_start: RationalTime,
+    pub enabled: bool,
+    pub transform: Transform2D,
+    pub speed_ramp: Vec<SpeedPoint>,
+    pub color_dag: ColorDag,
+    pub vfx_dag: SpatialVfxDag,
+    pub audio_gain_db: f32,
+    pub muted: bool,
+    pub bus_id: String,
+}
+
+impl Clip {
+    pub fn new(
+        name: impl Into<String>,
+        media_asset_id: impl Into<String>,
+        source_range: TimeRange,
+        timeline_start: RationalTime,
+        bus_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: name.into(),
+            media_asset_id: media_asset_id.into(),
+            source_range,
+            timeline_start,
+            enabled: true,
+            transform: Transform2D::default(),
+            speed_ramp: Vec::new(),
+            color_dag: ColorDag::default(),
+            vfx_dag: SpatialVfxDag::default(),
+            audio_gain_db: 0.0,
+            muted: false,
+            bus_id: bus_id.into(),
+        }
+    }
+
+    pub fn timeline_end_s(&self) -> f64 {
+        self.timeline_start.to_seconds() + self.source_range.duration.to_seconds()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Gap {
+    pub id: String,
+    pub duration: RationalTime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Transition {
+    pub id: String,
+    pub kind: String,
+    pub in_offset: RationalTime,
+    pub out_offset: RationalTime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "item_type", rename_all = "snake_case")]
+pub enum TimelineItem {
+    Clip(Clip),
+    Gap(Gap),
+    Transition(Transition),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Track {
+    pub id: String,
+    pub name: String,
+    pub kind: TrackKind,
+    pub muted: bool,
+    pub locked: bool,
+    pub items: Vec<TimelineItem>,
+}
+
+impl Track {
+    pub fn new(name: impl Into<String>, kind: TrackKind) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: name.into(),
+            kind,
+            muted: false,
+            locked: false,
+            items: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Timeline {
+    pub name: String,
+    pub tracks: Vec<Track>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioBus {
+    pub id: String,
+    pub name: String,
+    pub gain_db: f32,
+    pub muted: bool,
+    pub eq_highpass_hz: f32,
+    pub eq_presence_db: f32,
+    pub comp_threshold_db: f32,
+    pub comp_ratio: f32,
+    pub spectral_duck_key_bus: Option<String>,
+    pub spectral_duck_depth_db: f32,
+    pub spectral_duck_band_hz: [f32; 2],
+    pub spatial_pan: f32,
+}
+
+impl AudioBus {
+    pub fn dialogue_default() -> Self {
+        Self {
+            id: "bus_dialogue".to_string(),
+            name: "Dialogue".to_string(),
+            gain_db: 0.0,
+            muted: false,
+            eq_highpass_hz: 80.0,
+            eq_presence_db: 1.5,
+            comp_threshold_db: -18.0,
+            comp_ratio: 3.0,
+            spectral_duck_key_bus: None,
+            spectral_duck_depth_db: 0.0,
+            spectral_duck_band_hz: [1000.0, 4000.0],
+            spatial_pan: 0.0,
+        }
+    }
+
+    pub fn music_default() -> Self {
+        Self {
+            id: "bus_music".to_string(),
+            name: "Music".to_string(),
+            gain_db: -10.0,
+            muted: false,
+            eq_highpass_hz: 30.0,
+            eq_presence_db: 0.0,
+            comp_threshold_db: -12.0,
+            comp_ratio: 2.0,
+            spectral_duck_key_bus: Some("bus_dialogue".to_string()),
+            spectral_duck_depth_db: -6.0,
+            spectral_duck_band_hz: [1000.0, 4000.0],
+            spatial_pan: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AlignedWord {
+    pub word: String,
+    pub start_s: f64,
+    pub end_s: f64,
+    pub confidence: f32,
+    pub speaker: Option<String>,
+    pub is_filler: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BeatGrid {
+    pub bpm: f64,
+    pub beats_s: Vec<f64>,
+    pub downbeats_s: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SemanticIndex {
+    pub transcripts: HashMap<String, Vec<AlignedWord>>,
+    pub beat_grids: HashMap<String, BeatGrid>,
+    pub shot_cuts: HashMap<String, Vec<f64>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
+    pub fps: f64,
+    pub width: u32,
+    pub height: u32,
+    pub working_color_space: ColorSpace,
+    pub delivery_color_space: ColorSpace,
+    pub target_lufs: f32,
+    pub safe_zone: SafeZonePreset,
+    pub playhead_s: f64,
+    pub selected_clip_id: Option<String>,
+    pub media_assets: HashMap<String, MediaAsset>,
+    pub timeline: Timeline,
+    pub audio_buses: HashMap<String, AudioBus>,
+    pub semantic_index: SemanticIndex,
+    pub style_blueprints: HashMap<String, crate::style_blueprint::StyleBlueprint>,
+}
+
+impl Project {
+    pub fn new(name: impl Into<String>, width: u32, height: u32, fps: f64) -> Self {
+        let mut audio_buses = HashMap::new();
+        let dialogue = AudioBus::dialogue_default();
+        let music = AudioBus::music_default();
+        audio_buses.insert(dialogue.id.clone(), dialogue);
+        audio_buses.insert(music.id.clone(), music);
+
+        let safe_zone = if height > width {
+            SafeZonePreset::TikTok9x16
+        } else {
+            SafeZonePreset::YouTube16x9
+        };
+
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: name.into(),
+            created_at: Utc::now(),
+            fps,
+            width,
+            height,
+            working_color_space: ColorSpace::AcesCct,
+            delivery_color_space: ColorSpace::Rec709,
+            target_lufs: -14.0,
+            safe_zone,
+            playhead_s: 0.0,
+            selected_clip_id: None,
+            media_assets: HashMap::new(),
+            timeline: Timeline {
+                name: "Main Sequence".to_string(),
+                tracks: vec![
+                    Track::new("V1 Primary", TrackKind::Video),
+                    Track::new("G1 Graphics & Collages", TrackKind::Graphics),
+                    Track::new("C1 Kinetic Captions", TrackKind::Captions),
+                    Track::new("A1 Dialogue", TrackKind::Audio),
+                    Track::new("A2 Music Stems", TrackKind::MusicStem),
+                ],
+            },
+            audio_buses,
+            semantic_index: SemanticIndex::default(),
+            style_blueprints: HashMap::new(),
+        }
+    }
+
+    pub fn find_clip(&self, clip_id: &str) -> Option<&Clip> {
+        for track in &self.timeline.tracks {
+            for item in &track.items {
+                if let TimelineItem::Clip(clip) = item {
+                    if clip.id == clip_id {
+                        return Some(clip);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn find_clip_mut(&mut self, clip_id: &str) -> Option<&mut Clip> {
+        for track in &mut self.timeline.tracks {
+            for item in &mut track.items {
+                if let TimelineItem::Clip(clip) = item {
+                    if clip.id == clip_id {
+                        return Some(clip);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn total_duration_s(&self) -> f64 {
+        let mut max_end = 0.0_f64;
+        for track in &self.timeline.tracks {
+            for item in &track.items {
+                if let TimelineItem::Clip(clip) = item {
+                    max_end = max_end.max(clip.timeline_end_s());
+                }
+            }
+        }
+        max_end
+    }
+}

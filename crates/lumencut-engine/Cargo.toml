@@ -1,0 +1,26 @@
+[package]
+name = "lumencut-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+wgpu.workspace = true
+naga.workspace = true
+ocio.workspace = true
+taffy.workspace = true
+tiny-skia.workspace = true
+resvg.workspace = true
+ab_glyph.workspace = true
+image.workspace = true
+bytemuck.workspace = true
+base64.workspace = true
+pollster = "0.4"
+lumencut-scene = { path = "../lumencut-scene" }
+lumencut-audio = { path = "../lumencut-audio" }

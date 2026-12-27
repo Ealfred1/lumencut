@@ -1,0 +1,608 @@
+use crate::color::{
+    pack_grade_uniforms, pack_relight_uniforms, pack_vfx_uniforms, RenderViewMode,
+};
+use anyhow::{anyhow, Result};
+use image::{Rgba, RgbaImage};
+use lumencut_scene::{ColorDag, ShaderEffect, VirtualLight};
+use serde::{Deserialize, Serialize};
+use wgpu::util::DeviceExt;
+
+pub const PRIMARY_GRADE_WGSL: &str = include_str!("shaders/primary_grade.wgsl");
+pub const RELIGHT_TIER1_WGSL: &str = include_str!("shaders/relight_tier1.wgsl");
+pub const VFX_PACK_WGSL: &str = include_str!("shaders/vfx_pack.wgsl");
+pub const SCOPES_COMPUTE_WGSL: &str = include_str!("shaders/scopes_compute.wgsl");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScopesTelemetry {
+    pub width: u32,
+    pub height: u32,
+    pub rgb_p10: [f32; 3],
+    pub rgb_p50: [f32; 3],
+    pub rgb_p90: [f32; 3],
+    pub luma_p10: f32,
+    pub luma_p50: f32,
+    pub luma_p90: f32,
+    pub contrast_ratio: f32,
+    pub avg_saturation: f32,
+    pub shadow_clip_pct: f32,
+    pub highlight_clip_pct: f32,
+    pub skin_pixel_pct: f32,
+    pub skin_luma_ire: Option<f32>,
+    pub skin_hue_delta_deg: Option<f32>,
+    /// Compact 64-bin parade & luma curves for live UI scopes & MCP Apps widgets
+    pub hist_r_64: Vec<u32>,
+    pub hist_g_64: Vec<u32>,
+    pub hist_b_64: Vec<u32>,
+    pub hist_luma_64: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FrameRenderOutput {
+    pub image: RgbaImage,
+    pub scopes: ScopesTelemetry,
+}
+
+/// Validate all four embedded WGSL shaders through `naga` (used by tests & startup sanity checks).
+pub fn validate_all_wgsl_shaders() -> Result<()> {
+    let shaders = [
+        ("primary_grade.wgsl", PRIMARY_GRADE_WGSL),
+        ("relight_tier1.wgsl", RELIGHT_TIER1_WGSL),
+        ("vfx_pack.wgsl", VFX_PACK_WGSL),
+        ("scopes_compute.wgsl", SCOPES_COMPUTE_WGSL),
+    ];
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    );
+    for (name, src) in shaders {
+        let module = naga::front::wgsl::parse_str(src)
+            .map_err(|e| anyhow!("WGSL parse error in {name}: {}", e.emit_to_string(src)))?;
+        validator
+            .validate(&module)
+            .map_err(|e| anyhow!("WGSL validation error in {name}: {e:?}"))?;
+    }
+    Ok(())
+}
+
+/// Real native GPU execution engine using `wgpu 31` (Metal on Apple Silicon, Vulkan/DX12 elsewhere).
+/// Executes 16-bit float grading -> Tier-1 PBR Relighting -> VFX -> GPU Compute Scopes directly in VRAM.
+pub struct GpuRenderer {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    adapter_name: String,
+    grade_pipeline: wgpu::ComputePipeline,
+    relight_pipeline: wgpu::ComputePipeline,
+    vfx_pipeline: wgpu::ComputePipeline,
+    scopes_pipeline: wgpu::ComputePipeline,
+}
+
+impl GpuRenderer {
+    pub fn new_headless() -> Result<Self> {
+        pollster::block_on(Self::new_async())
+    }
+
+    pub async fn new_async() -> Result<Self> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            })
+            .await
+            .map_err(|e| anyhow!("No compatible GPU adapter found: {e:?}"))?;
+
+        let adapter_name = adapter.get_info().name;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("LumenCut GPU Device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| anyhow!("wgpu request_device failed: {e:?}"))?;
+
+        let grade_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("primary_grade"),
+            source: wgpu::ShaderSource::Wgsl(PRIMARY_GRADE_WGSL.into()),
+        });
+        let relight_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("relight_tier1"),
+            source: wgpu::ShaderSource::Wgsl(RELIGHT_TIER1_WGSL.into()),
+        });
+        let vfx_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vfx_pack"),
+            source: wgpu::ShaderSource::Wgsl(VFX_PACK_WGSL.into()),
+        });
+        let scopes_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("scopes_compute"),
+            source: wgpu::ShaderSource::Wgsl(SCOPES_COMPUTE_WGSL.into()),
+        });
+
+        let grade_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("grade_pipeline"),
+            layout: None,
+            module: &grade_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let relight_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("relight_pipeline"),
+            layout: None,
+            module: &relight_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let vfx_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("vfx_pipeline"),
+            layout: None,
+            module: &vfx_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let scopes_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("scopes_pipeline"),
+            layout: None,
+            module: &scopes_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        Ok(Self {
+            device,
+            queue,
+            adapter_name,
+            grade_pipeline,
+            relight_pipeline,
+            vfx_pipeline,
+            scopes_pipeline,
+        })
+    }
+
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
+    /// Execute the full 4-pass GPU pipeline on an input frame (Grade -> Tier-1 Relight -> VFX -> Scopes).
+    pub fn process_frame(
+        &self,
+        src_rgba: &RgbaImage,
+        normal_depth_rgba: Option<&RgbaImage>,
+        mask_rgba: Option<&RgbaImage>,
+        color_dag: &ColorDag,
+        lights: &[VirtualLight],
+        vfx: &[ShaderEffect],
+        view_mode: RenderViewMode,
+        frame_seed: f32,
+    ) -> Result<FrameRenderOutput> {
+        let width = src_rgba.width();
+        let height = src_rgba.height();
+        if width == 0 || height == 0 {
+            return Err(anyhow!("Empty input image"));
+        }
+
+        // Upload source RGBA8 texture
+        let src_tex = self.upload_rgba8_texture("src_tex", src_rgba);
+        let default_normals = if normal_depth_rgba.is_none() {
+            Some(synthesize_neutral_normal_depth(width, height))
+        } else {
+            None
+        };
+        let normals_img = normal_depth_rgba.unwrap_or_else(|| default_normals.as_ref().unwrap());
+        let normals_tex = self.upload_rgba8_texture("normals_tex", normals_img);
+
+        let default_mask = if mask_rgba.is_none() {
+            Some(RgbaImage::from_pixel(width, height, Rgba([255, 255, 255, 255])))
+        } else {
+            None
+        };
+        let mask_img = mask_rgba.unwrap_or_else(|| default_mask.as_ref().unwrap());
+        let mask_tex = self.upload_rgba8_texture("mask_tex", mask_img);
+
+        // Allocate 16-bit float HDR intermediate VRAM textures (zero CPU round-trip between passes!)
+        let tex_graded = self.create_hdr_storage_tex("tex_graded", width, height);
+        let tex_relit = self.create_hdr_storage_tex("tex_relit", width, height);
+        let tex_final = self.create_hdr_storage_tex("tex_final", width, height);
+
+        let grade_u = pack_grade_uniforms(color_dag, view_mode);
+        let grade_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("grade_uniforms"),
+                contents: bytemuck::bytes_of(&grade_u),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+
+        let relight_u = pack_relight_uniforms(lights, view_mode == RenderViewMode::Normals);
+        let relight_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("relight_uniforms"),
+                contents: bytemuck::bytes_of(&relight_u),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+
+        let vfx_u = pack_vfx_uniforms(
+            if view_mode == RenderViewMode::Graded { vfx } else { &[] },
+            frame_seed,
+        );
+        let vfx_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("vfx_uniforms"),
+                contents: bytemuck::bytes_of(&vfx_u),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+
+        // Scopes storage buffer: (256 * 4 + 16) * 4 bytes = 4160 bytes
+        let scopes_u32_count = 256 * 4 + 16;
+        let scopes_byte_size = (scopes_u32_count * 4) as u64;
+        let scopes_gpu_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scopes_gpu_buf"),
+            size: scopes_byte_size,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let zeros = vec![0u8; scopes_byte_size as usize];
+        self.queue.write_buffer(&scopes_gpu_buf, 0, &zeros);
+
+        let scopes_readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scopes_readback"),
+            size: scopes_byte_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let src_view = src_tex.create_view(&Default::default());
+        let normals_view = normals_tex.create_view(&Default::default());
+        let mask_view = mask_tex.create_view(&Default::default());
+        let graded_view = tex_graded.create_view(&Default::default());
+        let relit_view = tex_relit.create_view(&Default::default());
+        let final_view = tex_final.create_view(&Default::default());
+
+        let bg_grade = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_grade"),
+            layout: &self.grade_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&graded_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: grade_buf.as_entire_binding() },
+            ],
+        });
+
+        let bg_relight = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_relight"),
+            layout: &self.relight_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&graded_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&normals_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&mask_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&relit_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: relight_buf.as_entire_binding() },
+            ],
+        });
+
+        let bg_vfx = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_vfx"),
+            layout: &self.vfx_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&relit_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&final_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: vfx_buf.as_entire_binding() },
+            ],
+        });
+
+        let bg_scopes = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_scopes"),
+            layout: &self.scopes_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&final_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: scopes_gpu_buf.as_entire_binding() },
+            ],
+        });
+
+        // Prepare aligned image readback buffer (Rgba16Float = 8 bytes/pixel)
+        let bytes_per_pixel = 8u32;
+        let unpadded_bpr = width * bytes_per_pixel;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = ((unpadded_bpr + align - 1) / align) * align;
+        let img_readback_size = (padded_bpr * height) as u64;
+        let img_readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("img_readback"),
+            size: img_readback_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let wg_x = (width + 15) / 16;
+        let wg_y = (height + 15) / 16;
+
+        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("lumencut_frame_encoder"),
+        });
+
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.grade_pipeline);
+            pass.set_bind_group(0, &bg_grade, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+
+            pass.set_pipeline(&self.relight_pipeline);
+            pass.set_bind_group(0, &bg_relight, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+
+            pass.set_pipeline(&self.vfx_pipeline);
+            pass.set_bind_group(0, &bg_vfx, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+
+            pass.set_pipeline(&self.scopes_pipeline);
+            pass.set_bind_group(0, &bg_scopes, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+
+        encoder.copy_buffer_to_buffer(&scopes_gpu_buf, 0, &scopes_readback, 0, scopes_byte_size);
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex_final,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &img_readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        self.queue.submit(Some(encoder.finish()));
+
+        // Map both readback buffers
+        let scopes_data = self.map_buffer_u32(&scopes_readback)?;
+        let raw_f16_bytes = self.map_buffer_bytes(&img_readback)?;
+
+        let mut out_img = RgbaImage::new(width, height);
+        for y in 0..height {
+            let row_start = (y * padded_bpr) as usize;
+            for x in 0..width {
+                let px_off = row_start + (x * bytes_per_pixel) as usize;
+                let r = f16_to_f32(u16::from_le_bytes([raw_f16_bytes[px_off], raw_f16_bytes[px_off + 1]]));
+                let g = f16_to_f32(u16::from_le_bytes([raw_f16_bytes[px_off + 2], raw_f16_bytes[px_off + 3]]));
+                let b = f16_to_f32(u16::from_le_bytes([raw_f16_bytes[px_off + 4], raw_f16_bytes[px_off + 5]]));
+                let a = f16_to_f32(u16::from_le_bytes([raw_f16_bytes[px_off + 6], raw_f16_bytes[px_off + 7]]));
+                out_img.put_pixel(
+                    x,
+                    y,
+                    Rgba([
+                        (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (a.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    ]),
+                );
+            }
+        }
+
+        let scopes = decode_scopes_telemetry(width, height, &scopes_data);
+        Ok(FrameRenderOutput {
+            image: out_img,
+            scopes,
+        })
+    }
+
+    fn upload_rgba8_texture(&self, label: &str, img: &RgbaImage) -> wgpu::Texture {
+        let size = wgpu::Extent3d {
+            width: img.width(),
+            height: img.height(),
+            depth_or_array_layers: 1,
+        };
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            img.as_raw(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * img.width()),
+                rows_per_image: Some(img.height()),
+            },
+            size,
+        );
+        tex
+    }
+
+    fn create_hdr_storage_tex(&self, label: &str, width: u32, height: u32) -> wgpu::Texture {
+        self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    }
+
+    fn map_buffer_bytes(&self, buf: &wgpu::Buffer) -> Result<Vec<u8>> {
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        rx.recv()
+            .map_err(|_| anyhow!("Buffer map channel closed"))?
+            .map_err(|e| anyhow!("Buffer map failed: {e:?}"))?;
+        let data = slice
+            .get_mapped_range()
+            .map_err(|e| anyhow!("Buffer mapped range error: {e:?}"))?
+            .to_vec();
+        buf.unmap();
+        Ok(data)
+    }
+
+    fn map_buffer_u32(&self, buf: &wgpu::Buffer) -> Result<Vec<u32>> {
+        let bytes = self.map_buffer_bytes(buf)?;
+        Ok(bytemuck::cast_slice(&bytes).to_vec())
+    }
+}
+
+/// Synthesize a gentle convex studio-portrait normal/depth fallback when no neural depth map has been cached yet.
+fn synthesize_neutral_normal_depth(width: u32, height: u32) -> RgbaImage {
+    let mut img = RgbaImage::new(width, height);
+    for y in 0..height {
+        for x in 0..width {
+            let nx = (x as f32 / width as f32 - 0.5) * 0.7;
+            let ny = (y as f32 / height as f32 - 0.5) * 0.7;
+            let nz = (1.0 - (nx * nx + ny * ny).min(0.95)).sqrt();
+            let depth = (0.45 + 0.35 * nz).clamp(0.0, 1.0);
+            img.put_pixel(
+                x,
+                y,
+                Rgba([
+                    ((nx * 0.5 + 0.5) * 255.0) as u8,
+                    ((ny * 0.5 + 0.5) * 255.0) as u8,
+                    ((nz * 0.5 + 0.5) * 255.0) as u8,
+                    (depth * 255.0) as u8,
+                ]),
+            );
+        }
+    }
+    img
+}
+
+fn decode_scopes_telemetry(width: u32, height: u32, data: &[u32]) -> ScopesTelemetry {
+    let hr = &data[0..256];
+    let hg = &data[256..512];
+    let hb = &data[512..768];
+    let hl = &data[768..1024];
+    let stats = &data[1024..1040];
+
+    let total = stats[0].max(1) as f32;
+    let shadow_clip_pct = (stats[1] as f32 / total) * 100.0;
+    let highlight_clip_pct = (stats[2] as f32 / total) * 100.0;
+    let skin_px = stats[3];
+    let skin_pixel_pct = (skin_px as f32 / total) * 100.0;
+    let skin_luma_ire = if skin_px > 20 {
+        Some((stats[4] as f32 / skin_px as f32) * 0.1) // scaled *1000 -> IRE 0..100
+    } else {
+        None
+    };
+    let skin_hue_delta_deg = if skin_px > 20 {
+        Some((stats[5] as f32 / skin_px as f32) * 0.01)
+    } else {
+        None
+    };
+    let avg_saturation = (stats[6] as f32 / total) / 1000.0;
+
+    let rgb_p10 = [hist_quantile(hr, 0.10), hist_quantile(hg, 0.10), hist_quantile(hb, 0.10)];
+    let rgb_p50 = [hist_quantile(hr, 0.50), hist_quantile(hg, 0.50), hist_quantile(hb, 0.50)];
+    let rgb_p90 = [hist_quantile(hr, 0.90), hist_quantile(hg, 0.90), hist_quantile(hb, 0.90)];
+    let luma_p10 = hist_quantile(hl, 0.10);
+    let luma_p50 = hist_quantile(hl, 0.50);
+    let luma_p90 = hist_quantile(hl, 0.90);
+    let contrast_ratio = (luma_p90 + 0.05) / (luma_p10 + 0.05);
+
+    ScopesTelemetry {
+        width,
+        height,
+        rgb_p10,
+        rgb_p50,
+        rgb_p90,
+        luma_p10,
+        luma_p50,
+        luma_p90,
+        contrast_ratio,
+        avg_saturation,
+        shadow_clip_pct,
+        highlight_clip_pct,
+        skin_pixel_pct,
+        skin_luma_ire,
+        skin_hue_delta_deg,
+        hist_r_64: downsample_hist_64(hr),
+        hist_g_64: downsample_hist_64(hg),
+        hist_b_64: downsample_hist_64(hb),
+        hist_luma_64: downsample_hist_64(hl),
+    }
+}
+
+fn hist_quantile(hist: &[u32], q: f32) -> f32 {
+    let total: u64 = hist.iter().map(|&v| v as u64).sum();
+    if total == 0 {
+        return 0.0;
+    }
+    let target = (total as f64 * q as f64).round() as u64;
+    let mut acc = 0u64;
+    for (i, &cnt) in hist.iter().enumerate() {
+        acc += cnt as u64;
+        if acc >= target {
+            return i as f32 / 255.0;
+        }
+    }
+    1.0
+}
+
+fn downsample_hist_64(hist: &[u32]) -> Vec<u32> {
+    (0..64)
+        .map(|i| hist[i * 4..i * 4 + 4].iter().sum())
+        .collect()
+}
+
+/// IEEE 754 binary16 -> binary32 conversion.
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) & 1) as u32;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let frac = (bits & 0x03FF) as u32;
+
+    if exp == 0 {
+        if frac == 0 {
+            return f32::from_bits(sign << 31);
+        }
+        // Subnormal
+        let val = (frac as f32) * 2.0_f32.powi(-24);
+        return if sign == 1 { -val } else { val };
+    } else if exp == 31 {
+        return f32::from_bits((sign << 31) | 0x7F80_0000 | (frac << 13));
+    }
+    let f32_exp = exp + 127 - 15;
+    f32::from_bits((sign << 31) | (f32_exp << 23) | (frac << 13))
+}

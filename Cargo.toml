@@ -1,0 +1,53 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lumencut-scene",
+    "crates/lumencut-audio",
+    "crates/lumencut-engine",
+    "crates/lumencut-mcp",
+    "crates/lumencut-cli",
+    "apps/studio/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Eric Alfred", "LumenCut Contributors"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+uuid = { version = "1.11", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+tokio = { version = "1.43", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+loro = "1.21.3"
+wgpu = "31.0.1"
+naga = { version = "31.0.1", features = ["wgsl-in"] }
+ocio = "0.3.1"
+taffy = "0.17.0"
+tiny-skia = "0.12.0"
+resvg = "0.51.0"
+ab_glyph = "0.2.33"
+ebur128 = "0.1.11"
+rustfft = "6.4.1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+bytemuck = { version = "1.21", features = ["derive"] }
+base64 = "0.22"
+dirs = "6.0"
+axum = "0.8"
+tower-http = { version = "0.6", features = ["cors"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+hound = "3.5"
+
+[profile.dev]
+debug = 0
+strip = "debuginfo"
+
+[profile.release]
+strip = true
+lto = "thin"
