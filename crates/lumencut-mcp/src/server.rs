@@ -11,7 +11,8 @@ use lumencut_engine::{
 use lumencut_scene::{
     builtin_templates, export_otio_json, instantiate_motion_template, AlignedWord,
     AnimatedTransform, Clip, ClipTransition, ColorNode, CrdtProjectStore, EasingKind,
-    GpuTransitionKind, GraphicLayer, GraphicLayerKind, Keyframe, KeyframeTrack, Project,
+    FxBurst, FxEmitterEffect, FxEmitterKind, FxNozzle, GpuTransitionKind, GraphicLayer,
+    GraphicLayerKind, Keyframe, KeyframeTrack, LensBokehEffect, LensBokehZone, Project,
     RationalTime, ShaderEffect, ShaderEffectKind, StyleBlueprint, TimeRange,
     TimelineItem, TrackKind, VirtualLight, VirtualLightKind,
 };
@@ -359,6 +360,68 @@ impl McpServer {
                         "output_path": { "type": "string" },
                         "use_10bit": { "type": "boolean" }
                     }
+                }), None),
+                tool_def("color_light_add_fx_emitter", "Attach a native Metal GPU procedural HDR flame/plasma emitter (up to 4 synchronized tracked nozzles, e.g. simultaneous twin-bank BMW M4 blue turbo exhaust backfire flames with physical bounce light & optional warm-spark suppression).", json!({
+                    "type": "object",
+                    "required": ["clip_id", "nozzles", "bursts"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "clip_id": { "type": "string" },
+                        "label": { "type": "string" },
+                        "kind": { "type": "string", "enum": ["blue_turbo_flame", "amber_fire", "plasma_jet"] },
+                        "nozzles": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "start_xy": { "type": "array", "items": { "type": "number" } },
+                                    "end_xy": { "type": "array", "items": { "type": "number" } },
+                                    "dir_xy": { "type": "array", "items": { "type": "number" } },
+                                    "start_scale": { "type": "number" },
+                                    "end_scale": { "type": "number" }
+                                }
+                            }
+                        },
+                        "bursts": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "start_s": { "type": "number" },
+                                    "duration_s": { "type": "number" },
+                                    "intensity": { "type": "number" }
+                                }
+                            }
+                        },
+                        "bounce_intensity": { "type": "number" },
+                        "suppress_warm_sparks": { "type": "boolean" },
+                        "suppress_y_min": { "type": "number" }
+                    }
+                }), None),
+                tool_def("color_light_add_lens_bokeh", "Attach a native Metal GPU 48-tap Occlusion-Aware Optical Shallow-DOF Lens Bokeh shader that melts distracting/CG backgrounds into f/1.4 circular bokeh while keeping protected foreground subjects 100% tack-sharp.", json!({
+                    "type": "object",
+                    "required": ["clip_id"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "clip_id": { "type": "string" },
+                        "radius_px": { "type": "number" },
+                        "bokeh_gain": { "type": "number" },
+                        "use_subject_mask": { "type": "boolean" },
+                        "min_sharp_y": { "type": "number" },
+                        "keep_sharp_zones": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "cx": { "type": "number" },
+                                    "cy": { "type": "number" },
+                                    "rx": { "type": "number" },
+                                    "ry": { "type": "number" },
+                                    "feather": { "type": "number" }
+                                }
+                            }
+                        }
+                    }
                 }), None)
             ]
         })
@@ -520,6 +583,8 @@ impl McpServer {
             "color_light_upsert_grade_node" => self.tool_upsert_grade_node(&branch, &args),
             "color_light_relight_tier1_shader" => self.tool_relight_tier1(&branch, &args),
             "color_light_add_vfx_shader" => self.tool_add_vfx(&branch, &args),
+            "color_light_add_fx_emitter" => self.tool_add_fx_emitter(&branch, &args),
+            "color_light_add_lens_bokeh" => self.tool_add_lens_bokeh(&branch, &args),
             "edit_apply_caption_template" => self.tool_apply_caption(&branch, &args),
             "edit_upsert_graphic_layer" => self.tool_upsert_graphic(&branch, &args),
             "edit_apply_style_blueprint" => self.tool_apply_style(&branch, &args),
@@ -1426,6 +1491,117 @@ impl McpServer {
         Ok(tool_ok(
             format!("Applied Motion Template '{template_id}' with text '{text}' on clip {clip_id} ({})", handle.handle),
             json!({ "state_handle": handle.handle, "template_id": template_id }),
+            None,
+        ))
+    }
+
+    fn tool_add_fx_emitter(&self, branch: &str, args: &Value) -> Result<Value> {
+        let clip_id = args["clip_id"].as_str().ok_or_else(|| anyhow!("Missing clip_id"))?;
+        let label = args.get("label").and_then(|v| v.as_str()).unwrap_or("GPU FX Emitter").to_string();
+        let kind_str = args.get("kind").and_then(|v| v.as_str()).unwrap_or("blue_turbo_flame");
+        let kind = match kind_str {
+            "amber_fire" => FxEmitterKind::AmberFire,
+            "plasma_jet" => FxEmitterKind::PlasmaJet,
+            _ => FxEmitterKind::BlueTurboFlame,
+        };
+        let bounce_intensity = args.get("bounce_intensity").and_then(|v| v.as_f64()).unwrap_or(0.85) as f32;
+        let suppress_warm_sparks = args.get("suppress_warm_sparks").and_then(|v| v.as_bool()).unwrap_or(false);
+        let suppress_y_min = args.get("suppress_y_min").and_then(|v| v.as_f64()).unwrap_or(0.42) as f32;
+
+        let parse_v2 = |val: Option<&Value>, def: [f32; 2]| -> [f32; 2] {
+            val.and_then(|a| a.as_array())
+                .map(|arr| [
+                    arr.first().and_then(|v| v.as_f64()).unwrap_or(def[0] as f64) as f32,
+                    arr.get(1).and_then(|v| v.as_f64()).unwrap_or(def[1] as f64) as f32,
+                ])
+                .unwrap_or(def)
+        };
+
+        let mut nozzles = Vec::new();
+        if let Some(arr) = args.get("nozzles").and_then(|v| v.as_array()) {
+            for item in arr.iter().take(4) {
+                let start_xy = parse_v2(item.get("start_xy"), [0.5, 0.5]);
+                let end_xy = parse_v2(item.get("end_xy"), start_xy);
+                let dir_xy = parse_v2(item.get("dir_xy"), [0.0, 1.0]);
+                let start_scale = item.get("start_scale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                let end_scale = item.get("end_scale").and_then(|v| v.as_f64()).unwrap_or(start_scale as f64) as f32;
+                nozzles.push(FxNozzle { start_xy, end_xy, dir_xy, start_scale, end_scale });
+            }
+        }
+        let mut bursts = Vec::new();
+        if let Some(arr) = args.get("bursts").and_then(|v| v.as_array()) {
+            for item in arr {
+                bursts.push(FxBurst {
+                    start_s: item.get("start_s").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    duration_s: item.get("duration_s").and_then(|v| v.as_f64()).unwrap_or(0.45),
+                    intensity: item.get("intensity").and_then(|v| v.as_f64()).unwrap_or(1.2) as f32,
+                });
+            }
+        }
+
+        let nozzle_count = nozzles.len();
+        let burst_count = bursts.len();
+        let mut store = self.store.lock().unwrap();
+        let handle = store.mutate_branch(branch, format!("Add FX Emitter {label}"), |proj| {
+            let clip = proj.find_clip_mut(clip_id).ok_or_else(|| anyhow!("Clip not found"))?;
+            let clip_dur = clip.source_range.duration.to_seconds().max(0.1);
+            clip.vfx_dag.fx_emitters.push(FxEmitterEffect {
+                id: Uuid::new_v4().to_string(),
+                label: label.clone(),
+                enabled: true,
+                kind,
+                nozzles,
+                bursts,
+                bounce_intensity,
+                suppress_warm_sparks,
+                suppress_y_min,
+                clip_duration_s: clip_dur,
+            });
+            Ok(())
+        })?;
+        Ok(tool_ok(
+            format!("Attached GPU '{kind_str}' FX emitter '{label}' ({nozzle_count} synced nozzles, {burst_count} bursts) on clip {clip_id} ({})", handle.handle),
+            json!({ "state_handle": handle.handle, "kind": kind_str, "nozzles": nozzle_count, "bursts": burst_count }),
+            None,
+        ))
+    }
+
+    fn tool_add_lens_bokeh(&self, branch: &str, args: &Value) -> Result<Value> {
+        let clip_id = args["clip_id"].as_str().ok_or_else(|| anyhow!("Missing clip_id"))?;
+        let radius_px = args.get("radius_px").and_then(|v| v.as_f64()).unwrap_or(22.0) as f32;
+        let bokeh_gain = args.get("bokeh_gain").and_then(|v| v.as_f64()).unwrap_or(1.35) as f32;
+        let use_subject_mask = args.get("use_subject_mask").and_then(|v| v.as_bool()).unwrap_or(false);
+        let min_sharp_y = args.get("min_sharp_y").and_then(|v| v.as_f64()).unwrap_or(1.2) as f32;
+
+        let mut keep_sharp_zones = Vec::new();
+        if let Some(arr) = args.get("keep_sharp_zones").and_then(|v| v.as_array()) {
+            for z in arr.iter().take(4) {
+                keep_sharp_zones.push(LensBokehZone {
+                    cx: z.get("cx").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32,
+                    cy: z.get("cy").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32,
+                    rx: z.get("rx").and_then(|v| v.as_f64()).unwrap_or(0.25) as f32,
+                    ry: z.get("ry").and_then(|v| v.as_f64()).unwrap_or(0.25) as f32,
+                    feather: z.get("feather").and_then(|v| v.as_f64()).unwrap_or(0.10) as f32,
+                });
+            }
+        }
+        let zcount = keep_sharp_zones.len();
+        let mut store = self.store.lock().unwrap();
+        let handle = store.mutate_branch(branch, "Add Optical Lens Bokeh", |proj| {
+            let clip = proj.find_clip_mut(clip_id).ok_or_else(|| anyhow!("Clip not found"))?;
+            clip.vfx_dag.lens_bokeh = Some(LensBokehEffect {
+                enabled: true,
+                radius_px,
+                bokeh_gain,
+                use_subject_mask,
+                keep_sharp_zones,
+                min_sharp_y,
+            });
+            Ok(())
+        })?;
+        Ok(tool_ok(
+            format!("Attached 48-tap Occlusion-Aware Optical Lens Bokeh (radius={radius_px:.1}px, {zcount} sharp zones) on clip {clip_id} ({})", handle.handle),
+            json!({ "state_handle": handle.handle, "radius_px": radius_px, "zones": zcount }),
             None,
         ))
     }

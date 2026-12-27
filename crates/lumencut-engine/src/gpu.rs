@@ -14,11 +14,31 @@ pub const CAS_SHARPEN_WGSL: &str = include_str!("shaders/cas_sharpen.wgsl");
 pub const VFX_PACK_WGSL: &str = include_str!("shaders/vfx_pack.wgsl");
 pub const SCOPES_COMPUTE_WGSL: &str = include_str!("shaders/scopes_compute.wgsl");
 pub const TRANSITIONS_WGSL: &str = include_str!("shaders/transitions.wgsl");
+pub const FX_EMITTER_WGSL: &str = include_str!("shaders/fx_emitter.wgsl");
+pub const LENS_BOKEH_WGSL: &str = include_str!("shaders/lens_bokeh.wgsl");
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct TransitionUniforms {
     params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct FxEmitterUniforms {
+    ctrl: [f32; 4],
+    meta: [f32; 4],
+    nozzle_pos: [[f32; 4]; 4],
+    nozzle_dir: [[f32; 4]; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct LensBokehUniforms {
+    params: [f32; 4],
+    meta: [f32; 4],
+    zones: [[f32; 4]; 4],
+    feathers: [f32; 4],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +80,8 @@ pub fn validate_all_wgsl_shaders() -> Result<()> {
         ("vfx_pack.wgsl", VFX_PACK_WGSL),
         ("scopes_compute.wgsl", SCOPES_COMPUTE_WGSL),
         ("transitions.wgsl", TRANSITIONS_WGSL),
+        ("fx_emitter.wgsl", FX_EMITTER_WGSL),
+        ("lens_bokeh.wgsl", LENS_BOKEH_WGSL),
     ];
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
@@ -87,6 +109,8 @@ pub struct GpuRenderer {
     vfx_pipeline: wgpu::ComputePipeline,
     scopes_pipeline: wgpu::ComputePipeline,
     transition_pipeline: wgpu::ComputePipeline,
+    fx_emitter_pipeline: wgpu::ComputePipeline,
+    lens_bokeh_pipeline: wgpu::ComputePipeline,
 }
 
 impl GpuRenderer {
@@ -141,6 +165,14 @@ impl GpuRenderer {
             label: Some("transitions"),
             source: wgpu::ShaderSource::Wgsl(TRANSITIONS_WGSL.into()),
         });
+        let fx_emitter_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fx_emitter"),
+            source: wgpu::ShaderSource::Wgsl(FX_EMITTER_WGSL.into()),
+        });
+        let lens_bokeh_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lens_bokeh"),
+            source: wgpu::ShaderSource::Wgsl(LENS_BOKEH_WGSL.into()),
+        });
 
         let grade_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("grade_pipeline"),
@@ -190,6 +222,22 @@ impl GpuRenderer {
             compilation_options: Default::default(),
             cache: None,
         });
+        let fx_emitter_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("fx_emitter_pipeline"),
+            layout: None,
+            module: &fx_emitter_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let lens_bokeh_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("lens_bokeh_pipeline"),
+            layout: None,
+            module: &lens_bokeh_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
 
         Ok(Self {
             device,
@@ -201,6 +249,8 @@ impl GpuRenderer {
             vfx_pipeline,
             scopes_pipeline,
             transition_pipeline,
+            fx_emitter_pipeline,
+            lens_bokeh_pipeline,
         })
     }
 
@@ -622,6 +672,237 @@ impl GpuRenderer {
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &tex_out,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let raw = self.map_buffer_bytes(&readback)?;
+        let mut out = RgbaImage::new(width, height);
+        for y in 0..height {
+            let row_start = (y * padded_bpr) as usize;
+            for x in 0..width {
+                let off = row_start + (x * bytes_per_pixel) as usize;
+                let r = f16_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]));
+                let g = f16_to_f32(u16::from_le_bytes([raw[off + 2], raw[off + 3]]));
+                let b = f16_to_f32(u16::from_le_bytes([raw[off + 4], raw[off + 5]]));
+                out.put_pixel(
+                    x,
+                    y,
+                    Rgba([
+                        (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        255,
+                    ]),
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// Execute native Metal/wgpu Procedural FX Emitter pass:
+    /// - `suppress_stage = true`: Pre-grade surgical warm-spark cleanup below `suppress_y_min`.
+    /// - `suppress_stage = false`: Post-grade HDR simultaneous multi-nozzle flames + physical bounce light.
+    pub fn apply_fx_emitter(
+        &self,
+        frame: &RgbaImage,
+        emitter: &lumencut_scene::FxEmitterEffect,
+        local_t: f64,
+        suppress_stage: bool,
+    ) -> Result<RgbaImage> {
+        if !emitter.enabled {
+            return Ok(frame.clone());
+        }
+        if suppress_stage && !emitter.suppress_warm_sparks {
+            return Ok(frame.clone());
+        }
+
+        // Compute burst envelope at local_t
+        let mut env: f32 = 0.0;
+        if !suppress_stage {
+            for b in &emitter.bursts {
+                if local_t >= b.start_s && local_t <= b.start_s + b.duration_s && b.duration_s > 0.005 {
+                    let p = ((local_t - b.start_s) / b.duration_s).clamp(0.0, 1.0) as f32;
+                    let shape = if p < 0.14 {
+                        (p / 0.14).powf(0.55)
+                    } else if p < 0.45 {
+                        1.0 - (p - 0.14) * 0.25
+                    } else {
+                        0.9225 * (1.0 - (p - 0.45) / 0.55).max(0.0).powf(1.85)
+                    };
+                    env = env.max(shape * b.intensity);
+                }
+            }
+            if env <= 0.002 || emitter.nozzles.is_empty() {
+                return Ok(frame.clone());
+            }
+        }
+
+        let width = frame.width();
+        let height = frame.height();
+        let aspect = (width as f32) / (height.max(1) as f32);
+        let prog = if emitter.clip_duration_s > 0.01 {
+            (local_t / emitter.clip_duration_s).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+
+        let kind_f = match emitter.kind {
+            lumencut_scene::FxEmitterKind::BlueTurboFlame => 0.0,
+            lumencut_scene::FxEmitterKind::AmberFire => 1.0,
+            lumencut_scene::FxEmitterKind::PlasmaJet => 2.0,
+        };
+
+        let mut nozzle_pos = [[0.0f32; 4]; 4];
+        let mut nozzle_dir = [[0.0f32; 4]; 4];
+        let ncount = emitter.nozzles.len().min(4);
+        for (i, n) in emitter.nozzles.iter().take(4).enumerate() {
+            let nx = n.start_xy[0] + (n.end_xy[0] - n.start_xy[0]) * prog;
+            let ny = n.start_xy[1] + (n.end_xy[1] - n.start_xy[1]) * prog;
+            let sc = n.start_scale + (n.end_scale - n.start_scale) * prog;
+            nozzle_pos[i] = [nx, ny, sc, (i as f32) * 1.73 + 0.5];
+            nozzle_dir[i] = [n.dir_xy[0], n.dir_xy[1], 1.0, 1.0];
+        }
+
+        let u = FxEmitterUniforms {
+            ctrl: [
+                if suppress_stage { 1.0 } else { 0.0 },
+                kind_f,
+                local_t as f32,
+                env,
+            ],
+            meta: [ncount as f32, emitter.bounce_intensity, emitter.suppress_y_min, aspect],
+            nozzle_pos,
+            nozzle_dir,
+        };
+
+        let tex_src = self.upload_rgba8_texture("fx_em_src", frame);
+        let tex_out = self.create_hdr_storage_tex("fx_em_out", width, height);
+        let u_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("fx_em_u"),
+            contents: bytemuck::bytes_of(&u),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let vs = tex_src.create_view(&Default::default());
+        let vo = tex_out.create_view(&Default::default());
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_fx_em"),
+            layout: &self.fx_emitter_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&vs) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vo) },
+                wgpu::BindGroupEntry { binding: 2, resource: u_buf.as_entire_binding() },
+            ],
+        });
+
+        self.dispatch_and_readback_hdr(&self.fx_emitter_pipeline, &bg, &tex_out, width, height)
+    }
+
+    /// Execute native Metal/wgpu 48-tap Occlusion-Aware Optical Shallow-DOF Lens Bokeh pass.
+    pub fn apply_lens_bokeh(
+        &self,
+        frame: &RgbaImage,
+        mask_rgba: Option<&RgbaImage>,
+        bokeh: &lumencut_scene::LensBokehEffect,
+    ) -> Result<RgbaImage> {
+        if !bokeh.enabled || bokeh.radius_px < 0.5 {
+            return Ok(frame.clone());
+        }
+        let width = frame.width();
+        let height = frame.height();
+        let tex_src = self.upload_rgba8_texture("bokeh_src", frame);
+        let default_mask = if mask_rgba.is_none() {
+            Some(RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 255])))
+        } else {
+            None
+        };
+        let mask_img = mask_rgba.unwrap_or_else(|| default_mask.as_ref().unwrap());
+        let tex_mask = self.upload_rgba8_texture("bokeh_mask", mask_img);
+        let tex_out = self.create_hdr_storage_tex("bokeh_out", width, height);
+
+        let mut zones = [[0.0f32; 4]; 4];
+        let mut feathers = [0.08f32; 4];
+        let zcount = bokeh.keep_sharp_zones.len().min(4);
+        for (i, z) in bokeh.keep_sharp_zones.iter().take(4).enumerate() {
+            zones[i] = [z.cx, z.cy, z.rx, z.ry];
+            feathers[i] = z.feather;
+        }
+
+        // Scale radius relative to 1080p reference width so preview & master match optically
+        let scaled_radius = bokeh.radius_px * (width as f32 / 1080.0).max(0.5);
+        let u = LensBokehUniforms {
+            params: [
+                1.0,
+                scaled_radius,
+                bokeh.bokeh_gain,
+                if bokeh.use_subject_mask && mask_rgba.is_some() { 1.0 } else { 0.0 },
+            ],
+            meta: [zcount as f32, bokeh.min_sharp_y, 0.0, 0.0],
+            zones,
+            feathers,
+        };
+        let u_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("bokeh_u"),
+            contents: bytemuck::bytes_of(&u),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let vs = tex_src.create_view(&Default::default());
+        let vm = tex_mask.create_view(&Default::default());
+        let vo = tex_out.create_view(&Default::default());
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_bokeh"),
+            layout: &self.lens_bokeh_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&vs) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vm) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&vo) },
+                wgpu::BindGroupEntry { binding: 3, resource: u_buf.as_entire_binding() },
+            ],
+        });
+
+        self.dispatch_and_readback_hdr(&self.lens_bokeh_pipeline, &bg, &tex_out, width, height)
+    }
+
+    fn dispatch_and_readback_hdr(
+        &self,
+        pipeline: &wgpu::ComputePipeline,
+        bg: &wgpu::BindGroup,
+        tex_out: &wgpu::Texture,
+        width: u32,
+        height: u32,
+    ) -> Result<RgbaImage> {
+        let bytes_per_pixel = 8u32;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = ((width * bytes_per_pixel + align - 1) / align) * align;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hdr_readback"),
+            size: (padded_bpr * height) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bg, &[]);
+            pass.dispatch_workgroups((width + 15) / 16, (height + 15) / 16, 1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex_out,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,

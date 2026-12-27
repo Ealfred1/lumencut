@@ -240,7 +240,16 @@ pub fn render_timeline_to_mp4(
 
             // Apply keyframed/spring 2D transform (scale punch-ins, pans, rotation)
             let xform = clip.animated_transform.sample(local_t, &clip.transform);
-            let transformed = apply_transform_2d(&raw_frame, &xform);
+            let mut transformed = apply_transform_2d(&raw_frame, &xform);
+
+            // Pre-grade surgical spark/artifact cleanup if any FX emitter requests it
+            for em in &clip.vfx_dag.fx_emitters {
+                if em.enabled && em.suppress_warm_sparks {
+                    if let Ok(cleaned) = gpu.apply_fx_emitter(&transformed, em, local_t, true) {
+                        transformed = cleaned;
+                    }
+                }
+            }
 
             // Load cached mask / normal maps lazily if configured
             if let Some(mp) = &clip.vfx_dag.subject_mask_id {
@@ -287,6 +296,24 @@ pub fn render_timeline_to_mp4(
                     frame_idx as f32,
                 )?
                 .image;
+
+            // Execute native Metal GPU Selective Shallow-DOF Optical Lens Bokeh (foreground stays 100% sharp)
+            if let Some(bokeh) = &clip.vfx_dag.lens_bokeh {
+                if bokeh.enabled {
+                    if let Ok(defocused) = gpu.apply_lens_bokeh(&gpu_out, subj_mask, bokeh) {
+                        gpu_out = defocused;
+                    }
+                }
+            }
+
+            // Execute native Metal GPU Procedural HDR FX Emitters (e.g. twin-bank blue turbo exhaust flames)
+            for em in &clip.vfx_dag.fx_emitters {
+                if em.enabled {
+                    if let Ok(emitted) = gpu.apply_fx_emitter(&gpu_out, em, local_t, false) {
+                        gpu_out = emitted;
+                    }
+                }
+            }
 
             // Execute native Metal GPU transition shader if entering clip with `transition_in`
             if let Some(tr) = &clip.transition_in {

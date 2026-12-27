@@ -387,6 +387,68 @@ pub struct GraphicLayer {
     pub safe_zone: SafeZonePreset,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FxEmitterKind {
+    BlueTurboFlame,
+    AmberFire,
+    PlasmaJet,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FxNozzle {
+    pub start_xy: [f32; 2],
+    pub end_xy: [f32; 2],
+    /// Normalized jet direction in screen UV space (e.g. [0.0, 1.0] downward/outward)
+    pub dir_xy: [f32; 2],
+    pub start_scale: f32,
+    pub end_scale: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FxBurst {
+    /// Clip-local burst start time in seconds
+    pub start_s: f64,
+    /// Burst duration in seconds
+    pub duration_s: f64,
+    /// Peak flame intensity (typically 0.8..1.6)
+    pub intensity: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FxEmitterEffect {
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
+    pub kind: FxEmitterKind,
+    pub nozzles: Vec<FxNozzle>,
+    pub bursts: Vec<FxBurst>,
+    pub bounce_intensity: f32,
+    pub suppress_warm_sparks: bool,
+    pub suppress_y_min: f32,
+    pub clip_duration_s: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LensBokehZone {
+    pub cx: f32,
+    pub cy: f32,
+    pub rx: f32,
+    pub ry: f32,
+    pub feather: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LensBokehEffect {
+    pub enabled: bool,
+    pub radius_px: f32,
+    pub bokeh_gain: f32,
+    pub use_subject_mask: bool,
+    pub keep_sharp_zones: Vec<LensBokehZone>,
+    /// Optional vertical lower-body protection (pixels below this y with smooth fade stay sharp; set >= 1.1 to disable)
+    pub min_sharp_y: f32,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SpatialVfxDag {
     pub depth_normal_cache_id: Option<String>,
@@ -394,6 +456,10 @@ pub struct SpatialVfxDag {
     pub relight_lights: Vec<VirtualLight>,
     pub shader_fx: Vec<ShaderEffect>,
     pub graphic_layers: Vec<GraphicLayer>,
+    #[serde(default)]
+    pub fx_emitters: Vec<FxEmitterEffect>,
+    #[serde(default)]
+    pub lens_bokeh: Option<LensBokehEffect>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
