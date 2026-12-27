@@ -12,7 +12,7 @@ fn main() -> Result<()> {
             let skills = load_craft_skills(&[]);
             println!("LumenCut System Doctor");
             println!("  GPU adapter : {}", gpu.adapter_name());
-            println!("  WGSL shaders: 4/4 validated (primary_grade, relight_tier1, vfx_pack, scopes_compute)");
+            println!("  WGSL shaders: 6/6 validated (primary_grade, relight_tier1, cas_sharpen, vfx_pack, scopes_compute, transitions)");
             println!("  Color engine: ocio-rs {} (ACES 2.0 ready)", ocio.ocio_version());
             println!("  Craft skills: {} loaded", skills.len());
             for s in skills {

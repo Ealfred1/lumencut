@@ -58,6 +58,18 @@ struct GradeUpdateArgs {
     tint: f32,
     saturation: f32,
     highlight_rolloff: f32,
+    #[serde(default)]
+    cas_sharpen: f32,
+    #[serde(default)]
+    midtone_detail: f32,
+    #[serde(default)]
+    hue_shift_deg: f32,
+    #[serde(default)]
+    pw_enabled: bool,
+    #[serde(default)]
+    hsl_enabled: bool,
+    #[serde(default)]
+    hsl_hue_deg: f32,
 }
 
 #[derive(Deserialize)]
@@ -195,6 +207,36 @@ fn studio_import_media(
 }
 
 #[tauri::command]
+fn studio_add_template(
+    state: State<'_, StudioState>,
+    branch: String,
+    clip_id: String,
+    template_id: String,
+    text: String,
+) -> std::result::Result<StudioSnapshot, String> {
+    let mut store = state.store.lock().map_err(|e| e.to_string())?;
+    store
+        .mutate_branch(&branch, format!("Add template {template_id}"), |proj| {
+            let sz = proj.safe_zone;
+            let clip = proj.find_clip_mut(&clip_id).ok_or_else(|| anyhow!("Clip not found"))?;
+            let layer = lumencut_scene::instantiate_motion_template(
+                &template_id,
+                &text,
+                clip.timeline_start.to_seconds(),
+                clip.source_range.duration.to_seconds().min(8.0),
+                None,
+                sz,
+            )
+            .ok_or_else(|| anyhow!("Unknown template {template_id}"))?;
+            clip.vfx_dag.graphic_layers.push(layer);
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    drop(store);
+    studio_get_state(state)
+}
+
+#[tauri::command]
 fn studio_apply_style(
     state: State<'_, StudioState>,
     branch: String,
@@ -301,10 +343,26 @@ fn studio_render_preview(
         .process_frame(&src_img, None, None, &dag_b, &lights_b, &vfx_b, before_mode, time_s as f32)
         .map_err(|e| e.to_string())?;
 
+    let mut after_img = after_out.image;
+    if let Some(c) = &proj_after
+        .selected_clip_id
+        .as_deref()
+        .and_then(|id| proj_after.find_clip(id))
+    {
+        if !c.vfx_dag.graphic_layers.is_empty() {
+            let _ = lumencut_engine::composite_graphic_layers(
+                &mut after_img,
+                None,
+                &c.vfx_dag.graphic_layers,
+                time_s,
+            );
+        }
+    }
+
     Ok(PreviewFrameResponse {
         branch,
         compare_branch,
-        after_data_url: format!("data:image/png;base64,{}", encode_png(&after_out.image).map_err(|e| e.to_string())?),
+        after_data_url: format!("data:image/png;base64,{}", encode_png(&after_img).map_err(|e| e.to_string())?),
         before_data_url: format!("data:image/png;base64,{}", encode_png(&before_out.image).map_err(|e| e.to_string())?),
         scopes: after_out.scopes,
     })
@@ -331,6 +389,39 @@ fn studio_update_grade(
             n.tint = args.tint;
             n.saturation = args.saturation;
             n.highlight_rolloff = args.highlight_rolloff;
+            n.cas_sharpen = args.cas_sharpen;
+            n.midtone_detail = args.midtone_detail;
+            n.hue_shift_deg = args.hue_shift_deg;
+            n.power_window = if args.pw_enabled {
+                Some(lumencut_scene::PowerWindow {
+                    enabled: true,
+                    shape: lumencut_scene::PowerWindowShape::Ellipse,
+                    center_x: 0.50,
+                    center_y: 0.44,
+                    radius_x: 0.28,
+                    radius_y: 0.34,
+                    rotation_deg: 0.0,
+                    feather: 0.25,
+                    invert: false,
+                })
+            } else {
+                None
+            };
+            n.hsl_qualifier = if args.hsl_enabled {
+                Some(lumencut_scene::HslQualifier {
+                    enabled: true,
+                    hue_center_deg: args.hsl_hue_deg,
+                    hue_width_deg: 32.0,
+                    sat_min: 0.18,
+                    sat_max: 1.0,
+                    luma_min: 0.05,
+                    luma_max: 0.95,
+                    softness: 0.08,
+                    invert: false,
+                })
+            } else {
+                None
+            };
             Ok(())
         })
         .map_err(|e| e.to_string())?;
@@ -609,6 +700,7 @@ fn main() {
             studio_get_state,
             studio_pick_and_import_media,
             studio_import_media,
+            studio_add_template,
             studio_apply_style,
             studio_render_preview,
             studio_update_grade,
