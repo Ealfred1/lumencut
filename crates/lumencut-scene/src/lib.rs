@@ -1,12 +1,16 @@
+pub mod animation;
 pub mod crdt;
 pub mod ir;
 pub mod otio;
 pub mod style_blueprint;
+pub mod templates;
 
+pub use animation::{AnimatedTransform, ClipTransition, EasingKind, GpuTransitionKind, Keyframe, KeyframeTrack};
 pub use crdt::{BranchDiff, BranchInfo, CrdtProjectStore, StateHandle};
 pub use ir::*;
 pub use otio::{export_otio_json, import_otio_tracks};
 pub use style_blueprint::StyleBlueprint;
+pub use templates::{builtin_templates, instantiate_motion_template, MotionTemplateInfo};
 
 #[cfg(test)]
 mod tests {

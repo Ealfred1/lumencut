@@ -13,6 +13,13 @@ pub const RELIGHT_TIER1_WGSL: &str = include_str!("shaders/relight_tier1.wgsl");
 pub const CAS_SHARPEN_WGSL: &str = include_str!("shaders/cas_sharpen.wgsl");
 pub const VFX_PACK_WGSL: &str = include_str!("shaders/vfx_pack.wgsl");
 pub const SCOPES_COMPUTE_WGSL: &str = include_str!("shaders/scopes_compute.wgsl");
+pub const TRANSITIONS_WGSL: &str = include_str!("shaders/transitions.wgsl");
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TransitionUniforms {
+    params: [f32; 4],
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScopesTelemetry {
@@ -52,6 +59,7 @@ pub fn validate_all_wgsl_shaders() -> Result<()> {
         ("cas_sharpen.wgsl", CAS_SHARPEN_WGSL),
         ("vfx_pack.wgsl", VFX_PACK_WGSL),
         ("scopes_compute.wgsl", SCOPES_COMPUTE_WGSL),
+        ("transitions.wgsl", TRANSITIONS_WGSL),
     ];
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
@@ -78,6 +86,7 @@ pub struct GpuRenderer {
     cas_pipeline: wgpu::ComputePipeline,
     vfx_pipeline: wgpu::ComputePipeline,
     scopes_pipeline: wgpu::ComputePipeline,
+    transition_pipeline: wgpu::ComputePipeline,
 }
 
 impl GpuRenderer {
@@ -128,6 +137,10 @@ impl GpuRenderer {
             label: Some("scopes_compute"),
             source: wgpu::ShaderSource::Wgsl(SCOPES_COMPUTE_WGSL.into()),
         });
+        let transition_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("transitions"),
+            source: wgpu::ShaderSource::Wgsl(TRANSITIONS_WGSL.into()),
+        });
 
         let grade_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("grade_pipeline"),
@@ -169,6 +182,14 @@ impl GpuRenderer {
             compilation_options: Default::default(),
             cache: None,
         });
+        let transition_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("transition_pipeline"),
+            layout: None,
+            module: &transition_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
 
         Ok(Self {
             device,
@@ -179,6 +200,7 @@ impl GpuRenderer {
             cas_pipeline,
             vfx_pipeline,
             scopes_pipeline,
+            transition_pipeline,
         })
     }
 
@@ -524,6 +546,120 @@ impl GpuRenderer {
             image: out_img,
             scopes,
         })
+    }
+
+    /// Blend two same-size frames using native Metal/wgpu GPU Transition shaders
+    /// (`cross_dissolve`, `film_burn`, `whip_pan`, `zoom_punch`, `paper_rip`).
+    pub fn blend_transition(
+        &self,
+        frame_a: &RgbaImage,
+        frame_b: &RgbaImage,
+        kind: lumencut_scene::GpuTransitionKind,
+        progress: f32,
+        intensity: f32,
+    ) -> Result<RgbaImage> {
+        let width = frame_a.width();
+        let height = frame_a.height();
+        let fb_resized = if frame_b.width() != width || frame_b.height() != height {
+            Some(image::imageops::resize(frame_b, width, height, image::imageops::FilterType::Triangle))
+        } else {
+            None
+        };
+        let fb = fb_resized.as_ref().unwrap_or(frame_b);
+
+        let tex_a = self.upload_rgba8_texture("tr_a", frame_a);
+        let tex_b = self.upload_rgba8_texture("tr_b", fb);
+        let tex_out = self.create_hdr_storage_tex("tr_out", width, height);
+
+        let kind_f = match kind {
+            lumencut_scene::GpuTransitionKind::CrossDissolve => 0.0,
+            lumencut_scene::GpuTransitionKind::FilmBurn => 1.0,
+            lumencut_scene::GpuTransitionKind::WhipPan => 2.0,
+            lumencut_scene::GpuTransitionKind::ZoomPunch => 3.0,
+            lumencut_scene::GpuTransitionKind::PaperRip => 4.0,
+        };
+        let u = TransitionUniforms {
+            params: [progress.clamp(0.0, 1.0), kind_f, intensity, 1.0],
+        };
+        let u_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tr_u"),
+            contents: bytemuck::bytes_of(&u),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+
+        let va = tex_a.create_view(&Default::default());
+        let vb = tex_b.create_view(&Default::default());
+        let vo = tex_out.create_view(&Default::default());
+
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_tr"),
+            layout: &self.transition_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&va) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vb) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&vo) },
+                wgpu::BindGroupEntry { binding: 3, resource: u_buf.as_entire_binding() },
+            ],
+        });
+
+        let bytes_per_pixel = 8u32;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = ((width * bytes_per_pixel + align - 1) / align) * align;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tr_readback"),
+            size: (padded_bpr * height) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.transition_pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups((width + 15) / 16, (height + 15) / 16, 1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex_out,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let raw = self.map_buffer_bytes(&readback)?;
+        let mut out = RgbaImage::new(width, height);
+        for y in 0..height {
+            let row_start = (y * padded_bpr) as usize;
+            for x in 0..width {
+                let off = row_start + (x * bytes_per_pixel) as usize;
+                let r = f16_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]));
+                let g = f16_to_f32(u16::from_le_bytes([raw[off + 2], raw[off + 3]]));
+                let b = f16_to_f32(u16::from_le_bytes([raw[off + 4], raw[off + 5]]));
+                out.put_pixel(
+                    x,
+                    y,
+                    Rgba([
+                        (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        255,
+                    ]),
+                );
+            }
+        }
+        Ok(out)
     }
 
     fn upload_rgba8_texture(&self, label: &str, img: &RgbaImage) -> wgpu::Texture {

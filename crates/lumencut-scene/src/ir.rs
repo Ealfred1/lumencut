@@ -405,6 +405,10 @@ pub struct Clip {
     pub timeline_start: RationalTime,
     pub enabled: bool,
     pub transform: Transform2D,
+    #[serde(default)]
+    pub animated_transform: crate::animation::AnimatedTransform,
+    #[serde(default)]
+    pub transition_in: Option<crate::animation::ClipTransition>,
     pub speed_ramp: Vec<SpeedPoint>,
     pub color_dag: ColorDag,
     pub vfx_dag: SpatialVfxDag,
@@ -429,6 +433,8 @@ impl Clip {
             timeline_start,
             enabled: true,
             transform: Transform2D::default(),
+            animated_transform: crate::animation::AnimatedTransform::default(),
+            transition_in: None,
             speed_ramp: Vec::new(),
             color_dag: ColorDag::default(),
             vfx_dag: SpatialVfxDag::default(),

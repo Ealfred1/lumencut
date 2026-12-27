@@ -154,6 +154,38 @@ mod tests {
     }
 
     #[test]
+    fn gpu_transitions_spring_keyframes_and_opentype_templates_work() {
+        use lumencut_scene::{
+            instantiate_motion_template, AnimatedTransform, GpuTransitionKind, Transform2D,
+        };
+        let renderer = GpuRenderer::new_headless().expect("Metal GPU");
+
+        // 1. Spring zoom punch keyframe curve overshoots then settles on peak scale
+        let anim = AnimatedTransform::spring_zoom_punch(1.12, 0.4);
+        let t0 = anim.sample(0.0, &Transform2D::default());
+        let t_end = anim.sample(0.4, &Transform2D::default());
+        assert!((t0.scale_x - 1.0).abs() < 0.01);
+        assert!((t_end.scale_x - 1.12).abs() < 0.02);
+
+        // 2. GPU Film-Burn light leak transition adds bright golden flare at midpoint
+        let dark_a = RgbaImage::from_pixel(128, 128, Rgba([30, 35, 45, 255]));
+        let dark_b = RgbaImage::from_pixel(128, 128, Rgba([40, 45, 55, 255]));
+        let burned = renderer
+            .blend_transition(&dark_a, &dark_b, GpuTransitionKind::FilmBurn, 0.5, 1.0)
+            .expect("FilmBurn transition");
+        let mid = burned.get_pixel(64, 64);
+        assert!(mid[0] > 160 && mid[1] > 110, "FilmBurn should emit warm golden flash at midpoint, got {:?}", mid);
+
+        // 3. OpenType Kinetic Captions + Tilted Brand Pill template composite real pixels
+        let mut frame = RgbaImage::from_pixel(360, 640, Rgba([22, 24, 28, 255]));
+        let pill = instantiate_motion_template("viral-hook-pill", "LumenCut Pro", 0.0, 4.0, Some("#1D7BF2"), SafeZonePreset::TikTok9x16).unwrap();
+        let cap = instantiate_motion_template("kinetic-karaoke-captions", "CINEMATIC AI EDITING", 0.0, 4.0, Some("#F59E0B"), SafeZonePreset::TikTok9x16).unwrap();
+        composite_graphic_layers(&mut frame, None, &[pill, cap], 1.2).expect("OpenType composite");
+        let changed_px = frame.pixels().filter(|p| p[0] != 22 || p[1] != 24 || p[2] != 28).count();
+        assert!(changed_px > 2500, "Expected rich OpenType text & pill pixels, got {changed_px}");
+    }
+
+    #[test]
     fn fail_closed_qc_catches_silent_damage_flash_cut_and_safe_zone_collision() {
         let mut project = Project::new("QC Test", 1080, 1920, 30.0);
         // 1. Muted bus (silent damage)
