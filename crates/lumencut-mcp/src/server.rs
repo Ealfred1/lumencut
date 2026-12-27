@@ -5,8 +5,8 @@ use base64::Engine;
 use image::{Rgba, RgbaImage};
 use lumencut_audio::{analyze_audio_metrics, detect_beat_grid, read_wav_f32};
 use lumencut_engine::{
-    build_ffmpeg_grade_vf, export_10bit_master_from_source, extract_audio_wav, extract_frame_rgba,
-    probe_media, run_qc_gate, GpuRenderer, RenderViewMode,
+    extract_audio_wav, extract_frame_rgba, probe_media, render_timeline_to_mp4, run_qc_gate,
+    GpuRenderer, RenderViewMode, TimelineExportOptions,
 };
 use lumencut_scene::{
     export_otio_json, Clip, ColorNode, CrdtProjectStore, GraphicLayer, GraphicLayerKind, Project,
@@ -1212,38 +1212,29 @@ impl McpServer {
         let otio_path = out_path.with_extension("otio");
         std::fs::write(&otio_path, serde_json::to_string_pretty(&export_otio_json(&proj)?)?)?;
 
-        // Find primary clip source and apply grade filter chain via native FFmpeg 10-bit export
-        let first_clip = proj
-            .timeline
-            .tracks
-            .iter()
-            .filter(|t| t.kind == TrackKind::Video)
-            .flat_map(|t| t.items.iter())
-            .find_map(|it| match it {
-                TimelineItem::Clip(c) => Some(c),
-                _ => None,
-            });
-
-        if let Some(clip) = first_clip {
-            if let Some(asset) = proj.media_assets.get(&clip.media_asset_id) {
-                let vf = clip
-                    .color_dag
-                    .nodes
-                    .first()
-                    .map(build_ffmpeg_grade_vf);
-                export_10bit_master_from_source(
-                    Path::new(&asset.source_path),
-                    &out_path,
-                    vf.as_deref(),
-                    None,
-                    use_10bit,
-                )?;
-            }
-        }
+        // Full WYSIWYG Metal/wgpu frame-by-frame multi-track render + spectral-ducked audio mix
+        let opts = TimelineExportOptions::from_project(&proj, use_10bit);
+        let stats = render_timeline_to_mp4(&proj, &self.gpu, &out_path, &opts)?;
 
         Ok(tool_ok(
-            format!("Exported master '{}' (10-bit={}) + OTIO bundle '{}'", out_path.display(), use_10bit, otio_path.display()),
-            json!({ "output_path": out_path, "otio_path": otio_path, "qc": qc }),
+            format!(
+                "Exported WYSIWYG GPU master '{}' ({}x{}, {} frames, encoder={}, 10-bit={}) + OTIO bundle '{}'",
+                out_path.display(),
+                stats.width,
+                stats.height,
+                stats.total_frames,
+                stats.encoder_used,
+                use_10bit,
+                otio_path.display()
+            ),
+            json!({
+                "output_path": out_path,
+                "otio_path": otio_path,
+                "frames": stats.total_frames,
+                "encoder": stats.encoder_used,
+                "audio_gain_applied_db": stats.audio_gain_applied_db,
+                "qc": qc
+            }),
             None,
         ))
     }

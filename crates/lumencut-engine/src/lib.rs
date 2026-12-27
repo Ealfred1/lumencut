@@ -3,6 +3,7 @@ pub mod gpu;
 pub mod graphics;
 pub mod media;
 pub mod qc;
+pub mod timeline_renderer;
 
 pub use color::{build_ffmpeg_grade_vf, kelvin_to_rgb, OcioManager, RenderViewMode};
 pub use gpu::{validate_all_wgsl_shaders, FrameRenderOutput, GpuRenderer, ScopesTelemetry};
@@ -12,6 +13,9 @@ pub use media::{
     probe_media,
 };
 pub use qc::{run_qc_gate, QcCheck, QcReport, QcSeverity};
+pub use timeline_renderer::{
+    apply_transform_2d, render_timeline_to_mp4, TimelineExportOptions, TimelineRenderStats,
+};
 
 #[cfg(test)]
 mod tests {
@@ -183,6 +187,79 @@ mod tests {
         composite_graphic_layers(&mut frame, None, &[pill, cap], 1.2).expect("OpenType composite");
         let changed_px = frame.pixels().filter(|p| p[0] != 22 || p[1] != 24 || p[2] != 28).count();
         assert!(changed_px > 2500, "Expected rich OpenType text & pill pixels, got {changed_px}");
+    }
+
+    #[test]
+    fn multi_clip_gpu_timeline_render_with_transition_captions_and_ducked_audio() {
+        use lumencut_scene::{
+            instantiate_motion_template, AnimatedTransform, ClipTransition, GpuTransitionKind,
+            TrackKind,
+        };
+        use std::process::Command;
+
+        let tmp = std::env::temp_dir().join(format!("lc_tl_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let clip_a_path = tmp.join("clip_a.mp4");
+        let clip_b_path = tmp.join("clip_b.mp4");
+        let out_mp4 = tmp.join("master_gpu.mp4");
+
+        // Synthesize two distinct 1-second video clips with audio via FFmpeg
+        assert!(Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x283044:s=320x320:r=24:d=1", "-f", "lavfi", "-i", "sine=f=300:r=48000:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .arg(&clip_a_path)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("ffmpeg")
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x884433:s=320x320:r=24:d=1", "-f", "lavfi", "-i", "sine=f=600:r=48000:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .arg(&clip_b_path)
+            .status()
+            .unwrap()
+            .success());
+
+        let asset_a = probe_media(&clip_a_path, false).unwrap();
+        let asset_b = probe_media(&clip_b_path, false).unwrap();
+
+        let mut proj = Project::new("GPU Multi-Clip E2E", 320, 320, 24.0);
+        proj.media_assets.insert(asset_a.id.clone(), asset_a.clone());
+        proj.media_assets.insert(asset_b.id.clone(), asset_b.clone());
+
+        let mut c1 = Clip::new("Shot 1", &asset_a.id, TimeRange::from_seconds(0.0, 1.0, 24.0), RationalTime::from_seconds(0.0, 24.0), "bus_dialogue");
+        c1.color_dag.nodes[0].contrast = 1.15;
+        c1.color_dag.nodes[0].cas_sharpen = 0.5;
+        c1.animated_transform = AnimatedTransform::spring_zoom_punch(1.10, 0.5);
+        c1.vfx_dag.graphic_layers.push(
+            instantiate_motion_template("viral-hook-pill", "LumenCut v1", 0.0, 1.0, Some("#1D7BF2"), SafeZonePreset::None).unwrap()
+        );
+
+        let mut c2 = Clip::new("Shot 2", &asset_b.id, TimeRange::from_seconds(0.0, 1.0, 24.0), RationalTime::from_seconds(1.0, 24.0), "bus_dialogue");
+        c2.transition_in = Some(ClipTransition { kind: GpuTransitionKind::FilmBurn, duration_s: 0.4 });
+        c2.vfx_dag.graphic_layers.push(
+            instantiate_motion_template("kinetic-karaoke-captions", "REAL GPU RENDER", 1.0, 1.0, Some("#F59E0B"), SafeZonePreset::None).unwrap()
+        );
+
+        let v1 = proj.timeline.tracks.iter_mut().find(|t| t.kind == TrackKind::Video).unwrap();
+        v1.items.push(TimelineItem::Clip(c1));
+        v1.items.push(TimelineItem::Clip(c2));
+
+        let gpu = GpuRenderer::new_headless().unwrap();
+        let opts = TimelineExportOptions {
+            width: 320,
+            height: 320,
+            fps: 24.0,
+            use_10bit: false,
+            hardware_encode: cfg!(target_os = "macos"),
+        };
+        let stats = render_timeline_to_mp4(&proj, &gpu, &out_mp4, &opts).expect("Full GPU timeline export");
+        assert_eq!(stats.total_frames, 48);
+        assert!(out_mp4.exists());
+
+        let probed = probe_media(&out_mp4, false).unwrap();
+        assert_eq!(probed.width, 320);
+        assert!(probed.has_audio);
+        assert!(probed.duration_s >= 1.8);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

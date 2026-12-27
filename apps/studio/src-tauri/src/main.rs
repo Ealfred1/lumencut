@@ -4,8 +4,8 @@ use anyhow::{anyhow, Result};
 use base64::Engine;
 use image::{Rgba, RgbaImage};
 use lumencut_engine::{
-    build_ffmpeg_grade_vf, export_10bit_master_from_source, extract_frame_rgba, probe_media,
-    run_qc_gate, GpuRenderer, QcReport, RenderViewMode, ScopesTelemetry,
+    extract_frame_rgba, probe_media, render_timeline_to_mp4, run_qc_gate, GpuRenderer, QcReport,
+    RenderViewMode, ScopesTelemetry, TimelineExportOptions,
 };
 use lumencut_mcp::{
     install_mcp_for_client, load_craft_skills, resolve_mcp_binary_path, CraftSkill,
@@ -446,30 +446,15 @@ fn studio_export_master(
     std::fs::write(&otio, serde_json::to_string_pretty(&otio_json).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
 
-    if let Some(clip) = proj
-        .timeline
-        .tracks
-        .iter()
-        .filter(|t| t.kind == TrackKind::Video)
-        .flat_map(|t| t.items.iter())
-        .find_map(|i| match i {
-            TimelineItem::Clip(c) => Some(c),
-            _ => None,
-        })
-    {
-        if let Some(asset) = proj.media_assets.get(&clip.media_asset_id) {
-            let vf = clip.color_dag.nodes.first().map(build_ffmpeg_grade_vf);
-            export_10bit_master_from_source(
-                Path::new(&asset.source_path),
-                &out,
-                vf.as_deref(),
-                None,
-                use_10bit,
-            )
-            .map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(format!("Exported {} + {}", out.display(), otio.display()))
+    let opts = TimelineExportOptions::from_project(&proj, use_10bit);
+    let stats = render_timeline_to_mp4(&proj, &state.gpu, &out, &opts).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "Exported GPU master {} ({} frames via {}) + {}",
+        out.display(),
+        stats.total_frames,
+        stats.encoder_used,
+        otio.display()
+    ))
 }
 
 fn load_frame_for_project(proj: &Project, time_s: f64) -> (RgbaImage, Option<Clip>) {
