@@ -547,8 +547,8 @@ impl McpServer {
         let asset = probe_media(Path::new(path_str), is_ref)?;
         let asset_id = asset.id.clone();
         let asset_name = asset.name.clone();
-        let dur = asset.duration_s.max(1.0);
         let fps = asset.fps.max(24.0);
+        let dur = asset.duration_s.max(1.0 / fps);
         let mut clip_id = String::new();
 
         let mut store = self.store.lock().unwrap();

@@ -172,8 +172,8 @@ fn studio_import_media(
         .mutate_branch(&branch, format!("Import {}", asset.name), |proj| {
             let aid = asset.id.clone();
             let aname = asset.name.clone();
-            let dur = asset.duration_s.max(1.0);
             let fps = asset.fps.max(24.0);
+            let dur = asset.duration_s.max(1.0 / fps);
             proj.media_assets.insert(aid.clone(), asset.clone());
             if let Some(bp) = extracted_bp.clone() {
                 proj.style_blueprints.insert(bp.id.clone(), bp);
