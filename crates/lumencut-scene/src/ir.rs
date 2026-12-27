@@ -135,6 +135,55 @@ pub enum ColorNodeKind {
     Lut3D,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskRouting {
+    #[default]
+    FullFrame,
+    SubjectOnly,
+    BackgroundOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerWindowShape {
+    #[default]
+    Ellipse,
+    LinearGradient,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PowerWindow {
+    pub enabled: bool,
+    #[serde(default)]
+    pub shape: PowerWindowShape,
+    pub center_x: f32,
+    pub center_y: f32,
+    pub radius_x: f32,
+    pub radius_y: f32,
+    #[serde(default)]
+    pub rotation_deg: f32,
+    pub feather: f32,
+    #[serde(default)]
+    pub invert: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HslQualifier {
+    pub enabled: bool,
+    /// Center hue in degrees [0..360)
+    pub hue_center_deg: f32,
+    /// Half-width of accepted hue band in degrees (e.g. 25.0)
+    pub hue_width_deg: f32,
+    pub sat_min: f32,
+    pub sat_max: f32,
+    pub luma_min: f32,
+    pub luma_max: f32,
+    pub softness: f32,
+    #[serde(default)]
+    pub invert: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColorNode {
     pub id: String,
@@ -158,6 +207,18 @@ pub struct ColorNode {
     pub lut_path: Option<String>,
     pub lut_intensity: f32,
     pub mask_id: Option<String>,
+    #[serde(default)]
+    pub mask_routing: MaskRouting,
+    #[serde(default)]
+    pub power_window: Option<PowerWindow>,
+    #[serde(default)]
+    pub hsl_qualifier: Option<HslQualifier>,
+    #[serde(default)]
+    pub hue_shift_deg: f32,
+    #[serde(default)]
+    pub midtone_detail: f32,
+    #[serde(default)]
+    pub cas_sharpen: f32,
 }
 
 impl ColorNode {
@@ -184,6 +245,12 @@ impl ColorNode {
             lut_path: None,
             lut_intensity: 1.0,
             mask_id: None,
+            mask_routing: MaskRouting::FullFrame,
+            power_window: None,
+            hsl_qualifier: None,
+            hue_shift_deg: 0.0,
+            midtone_detail: 0.0,
+            cas_sharpen: 0.0,
         }
     }
 }
@@ -264,6 +331,8 @@ pub enum ShaderEffectKind {
     Halftone,
     ChromaticAberration,
     Vignette,
+    Sharpen,
+    Clarity,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

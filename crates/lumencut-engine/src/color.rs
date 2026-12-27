@@ -1,6 +1,9 @@
 use anyhow::{anyhow, Result};
 use bytemuck::{Pod, Zeroable};
-use lumencut_scene::{ColorDag, ColorNode, ShaderEffect, ShaderEffectKind, VirtualLight, VirtualLightKind};
+use lumencut_scene::{
+    ColorDag, ColorNode, MaskRouting, PowerWindowShape, ShaderEffect, ShaderEffectKind,
+    VirtualLight, VirtualLightKind,
+};
 use std::path::Path;
 
 #[repr(C)]
@@ -14,6 +17,18 @@ pub struct GradeUniforms {
     pub cdl_slope: [f32; 4],
     pub cdl_offset: [f32; 4],
     pub cdl_power: [f32; 4],
+    pub pw_geom: [f32; 4],
+    pub pw_opts: [f32; 4],
+    pub pw_rot: [f32; 4],
+    pub hsl_hue: [f32; 4],
+    pub hsl_sat_luma: [f32; 4],
+    pub hsl_opts: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct CasUniforms {
+    pub params: [f32; 4],
 }
 
 #[repr(C)]
@@ -71,63 +86,111 @@ pub fn kelvin_to_rgb(kelvin: f32) -> [f32; 3] {
     [r / 255.0, g / 255.0, b / 255.0]
 }
 
-/// Pack active ColorDag primary/CDL nodes into a GPU GradeUniforms buffer.
-pub fn pack_grade_uniforms(dag: &ColorDag, view_mode: RenderViewMode) -> GradeUniforms {
-    let mut lift = [0.0_f32; 3];
-    let mut gamma = [0.0_f32; 3];
-    let mut gain = [1.0_f32; 3];
-    let mut offset = [0.0_f32; 3];
-    let mut exposure = 0.0_f32;
-    let mut contrast = 1.0_f32;
-    let mut pivot = 0.435_f32;
-    let mut saturation = 1.0_f32;
-    let mut temp_k_accum = 0.0_f32;
-    let mut tint = 0.0_f32;
-    let mut rolloff = 0.0_f32;
-    let mut cdl_slope = [1.0_f32; 3];
-    let mut cdl_offset = [0.0_f32; 3];
-    let mut cdl_power = [1.0_f32; 3];
-    let mut any_enabled = false;
-
-    for node in &dag.nodes {
-        if !node.enabled {
-            continue;
-        }
-        any_enabled = true;
-        for c in 0..3 {
-            lift[c] += node.lift[c];
-            gamma[c] += node.gamma[c];
-            gain[c] *= node.gain[c];
-            offset[c] += node.offset[c];
-            cdl_slope[c] *= node.cdl_slope[c];
-            cdl_offset[c] += node.cdl_offset[c];
-            cdl_power[c] *= node.cdl_power[c];
-        }
-        exposure += node.exposure_stops;
-        contrast *= node.contrast;
-        pivot = node.pivot;
-        saturation *= node.saturation;
-        // Relative to 6500K neutral: warmer > 0, cooler < 0
-        temp_k_accum += (6500.0 - node.temperature_k) / 2500.0;
-        tint += node.tint;
-        rolloff = rolloff.max(node.highlight_rolloff);
-    }
-
+/// Pack a SINGLE ColorNode (including Power Window, HSL Qualifier & Subject/BG MaskRouting)
+/// for true multi-node sequential GPU evaluation.
+pub fn pack_single_node_uniforms(node: &ColorNode, view_mode: RenderViewMode) -> GradeUniforms {
     let vm = match view_mode {
         RenderViewMode::Graded => 0.0,
         RenderViewMode::FalseColor => 1.0,
         RenderViewMode::Raw | RenderViewMode::Normals | RenderViewMode::Mask => 2.0,
     };
+    let routing = match node.mask_routing {
+        MaskRouting::FullFrame => 0.0,
+        MaskRouting::SubjectOnly => 1.0,
+        MaskRouting::BackgroundOnly => 2.0,
+    };
+    let (pw_geom, pw_opts, pw_rot) = if let Some(pw) = &node.power_window {
+        if pw.enabled {
+            let rad = pw.rotation_deg.to_radians();
+            (
+                [pw.center_x, pw.center_y, pw.radius_x, pw.radius_y],
+                [
+                    1.0,
+                    match pw.shape {
+                        PowerWindowShape::Ellipse => 0.0,
+                        PowerWindowShape::LinearGradient => 1.0,
+                    },
+                    pw.feather,
+                    if pw.invert { 1.0 } else { 0.0 },
+                ],
+                [rad.cos(), rad.sin(), 0.0, 0.0],
+            )
+        } else {
+            ([0.5, 0.5, 0.5, 0.5], [0.0; 4], [1.0, 0.0, 0.0, 0.0])
+        }
+    } else {
+        ([0.5, 0.5, 0.5, 0.5], [0.0; 4], [1.0, 0.0, 0.0, 0.0])
+    };
 
+    let (hsl_hue, hsl_sat_luma, hsl_opts) = if let Some(q) = &node.hsl_qualifier {
+        if q.enabled {
+            (
+                [1.0, q.hue_center_deg.rem_euclid(360.0), q.hue_width_deg, q.softness],
+                [q.sat_min, q.sat_max, q.luma_min, q.luma_max],
+                [if q.invert { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+            )
+        } else {
+            ([0.0; 4], [0.0, 1.0, 0.0, 1.0], [0.0; 4])
+        }
+    } else {
+        ([0.0; 4], [0.0, 1.0, 0.0, 1.0], [0.0; 4])
+    };
+
+    let temp_shift = ((6500.0 - node.temperature_k) / 2500.0).clamp(-1.5, 1.5);
     GradeUniforms {
-        lift_exposure: [lift[0], lift[1], lift[2], exposure],
-        gamma_contrast: [gamma[0], gamma[1], gamma[2], contrast],
-        gain_pivot: [gain[0], gain[1], gain[2], pivot],
-        offset_sat: [offset[0], offset[1], offset[2], saturation],
-        wb_rolloff: [temp_k_accum.clamp(-1.5, 1.5), tint.clamp(-1.0, 1.0), rolloff, vm],
-        cdl_slope: [cdl_slope[0], cdl_slope[1], cdl_slope[2], if any_enabled { 1.0 } else { 0.0 }],
-        cdl_offset: [cdl_offset[0], cdl_offset[1], cdl_offset[2], 0.0],
-        cdl_power: [cdl_power[0], cdl_power[1], cdl_power[2], 0.0],
+        lift_exposure: [node.lift[0], node.lift[1], node.lift[2], node.exposure_stops],
+        gamma_contrast: [node.gamma[0], node.gamma[1], node.gamma[2], node.contrast],
+        gain_pivot: [node.gain[0], node.gain[1], node.gain[2], node.pivot],
+        offset_sat: [node.offset[0], node.offset[1], node.offset[2], node.saturation],
+        wb_rolloff: [temp_shift, node.tint.clamp(-1.0, 1.0), node.highlight_rolloff, vm],
+        cdl_slope: [
+            node.cdl_slope[0],
+            node.cdl_slope[1],
+            node.cdl_slope[2],
+            if node.enabled { 1.0 } else { 0.0 },
+        ],
+        cdl_offset: [node.cdl_offset[0], node.cdl_offset[1], node.cdl_offset[2], node.hue_shift_deg],
+        cdl_power: [node.cdl_power[0], node.cdl_power[1], node.cdl_power[2], routing],
+        pw_geom,
+        pw_opts,
+        pw_rot,
+        hsl_hue,
+        hsl_sat_luma,
+        hsl_opts,
+    }
+}
+
+pub fn pack_cas_uniforms(dag: &ColorDag, vfx: &[ShaderEffect]) -> CasUniforms {
+    let mut cas = 0.0_f32;
+    let mut clarity = 0.0_f32;
+    for n in &dag.nodes {
+        if n.enabled {
+            cas = cas.max(n.cas_sharpen);
+            clarity += n.midtone_detail;
+        }
+    }
+    for fx in vfx {
+        if !fx.enabled {
+            continue;
+        }
+        match fx.kind {
+            ShaderEffectKind::Sharpen => cas = cas.max(fx.intensity),
+            ShaderEffectKind::Clarity => clarity += fx.intensity,
+            _ => {}
+        }
+    }
+    let enabled = if cas > 0.001 || clarity.abs() > 0.001 { 1.0 } else { 0.0 };
+    CasUniforms {
+        params: [cas.clamp(0.0, 1.0), clarity.clamp(-1.0, 1.0), enabled, 0.0],
+    }
+}
+
+/// Legacy single-pass helper kept for raw/false-color bypass views.
+pub fn pack_grade_uniforms(dag: &ColorDag, view_mode: RenderViewMode) -> GradeUniforms {
+    if let Some(first) = dag.nodes.iter().find(|n| n.enabled) {
+        pack_single_node_uniforms(first, view_mode)
+    } else {
+        pack_single_node_uniforms(&ColorNode::primary_default("Pass"), view_mode)
     }
 }
 
@@ -193,6 +256,7 @@ pub fn pack_vfx_uniforms(effects: &[ShaderEffect], frame_seed: f32) -> VfxUnifor
             ShaderEffectKind::Vignette => vignette += fx.intensity,
             ShaderEffectKind::Halftone => halftone += fx.intensity,
             ShaderEffectKind::PaperTear => grain += fx.intensity * 0.25,
+            ShaderEffectKind::Sharpen | ShaderEffectKind::Clarity => {}
         }
     }
 

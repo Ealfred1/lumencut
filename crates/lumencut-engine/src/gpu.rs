@@ -1,14 +1,16 @@
 use crate::color::{
-    pack_grade_uniforms, pack_relight_uniforms, pack_vfx_uniforms, RenderViewMode,
+    pack_cas_uniforms, pack_grade_uniforms, pack_relight_uniforms, pack_single_node_uniforms,
+    pack_vfx_uniforms, RenderViewMode,
 };
 use anyhow::{anyhow, Result};
 use image::{Rgba, RgbaImage};
-use lumencut_scene::{ColorDag, ShaderEffect, VirtualLight};
+use lumencut_scene::{ColorDag, ColorNode, ShaderEffect, VirtualLight};
 use serde::{Deserialize, Serialize};
 use wgpu::util::DeviceExt;
 
 pub const PRIMARY_GRADE_WGSL: &str = include_str!("shaders/primary_grade.wgsl");
 pub const RELIGHT_TIER1_WGSL: &str = include_str!("shaders/relight_tier1.wgsl");
+pub const CAS_SHARPEN_WGSL: &str = include_str!("shaders/cas_sharpen.wgsl");
 pub const VFX_PACK_WGSL: &str = include_str!("shaders/vfx_pack.wgsl");
 pub const SCOPES_COMPUTE_WGSL: &str = include_str!("shaders/scopes_compute.wgsl");
 
@@ -42,11 +44,12 @@ pub struct FrameRenderOutput {
     pub scopes: ScopesTelemetry,
 }
 
-/// Validate all four embedded WGSL shaders through `naga` (used by tests & startup sanity checks).
+/// Validate all embedded WGSL shaders through `naga` (used by tests & startup sanity checks).
 pub fn validate_all_wgsl_shaders() -> Result<()> {
     let shaders = [
         ("primary_grade.wgsl", PRIMARY_GRADE_WGSL),
         ("relight_tier1.wgsl", RELIGHT_TIER1_WGSL),
+        ("cas_sharpen.wgsl", CAS_SHARPEN_WGSL),
         ("vfx_pack.wgsl", VFX_PACK_WGSL),
         ("scopes_compute.wgsl", SCOPES_COMPUTE_WGSL),
     ];
@@ -72,6 +75,7 @@ pub struct GpuRenderer {
     adapter_name: String,
     grade_pipeline: wgpu::ComputePipeline,
     relight_pipeline: wgpu::ComputePipeline,
+    cas_pipeline: wgpu::ComputePipeline,
     vfx_pipeline: wgpu::ComputePipeline,
     scopes_pipeline: wgpu::ComputePipeline,
 }
@@ -112,6 +116,10 @@ impl GpuRenderer {
             label: Some("relight_tier1"),
             source: wgpu::ShaderSource::Wgsl(RELIGHT_TIER1_WGSL.into()),
         });
+        let cas_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cas_sharpen"),
+            source: wgpu::ShaderSource::Wgsl(CAS_SHARPEN_WGSL.into()),
+        });
         let vfx_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("vfx_pack"),
             source: wgpu::ShaderSource::Wgsl(VFX_PACK_WGSL.into()),
@@ -133,6 +141,14 @@ impl GpuRenderer {
             label: Some("relight_pipeline"),
             layout: None,
             module: &relight_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let cas_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cas_pipeline"),
+            layout: None,
+            module: &cas_shader,
             entry_point: Some("main"),
             compilation_options: Default::default(),
             cache: None,
@@ -160,6 +176,7 @@ impl GpuRenderer {
             adapter_name,
             grade_pipeline,
             relight_pipeline,
+            cas_pipeline,
             vfx_pipeline,
             scopes_pipeline,
         })
@@ -205,26 +222,134 @@ impl GpuRenderer {
         let mask_img = mask_rgba.unwrap_or_else(|| default_mask.as_ref().unwrap());
         let mask_tex = self.upload_rgba8_texture("mask_tex", mask_img);
 
-        // Allocate 16-bit float HDR intermediate VRAM textures (zero CPU round-trip between passes!)
-        let tex_graded = self.create_hdr_storage_tex("tex_graded", width, height);
+        // Allocate 16-bit float HDR ping-pong VRAM textures for multi-node serial micro-grading
+        let tex_ping = self.create_hdr_storage_tex("tex_ping", width, height);
+        let tex_pong = self.create_hdr_storage_tex("tex_pong", width, height);
         let tex_relit = self.create_hdr_storage_tex("tex_relit", width, height);
+        let tex_cas = self.create_hdr_storage_tex("tex_cas", width, height);
         let tex_final = self.create_hdr_storage_tex("tex_final", width, height);
 
-        let grade_u = pack_grade_uniforms(color_dag, view_mode);
-        let grade_buf = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("grade_uniforms"),
-                contents: bytemuck::bytes_of(&grade_u),
+        let src_view = src_tex.create_view(&Default::default());
+        let normals_view = normals_tex.create_view(&Default::default());
+        let mask_view = mask_tex.create_view(&Default::default());
+        let ping_view = tex_ping.create_view(&Default::default());
+        let pong_view = tex_pong.create_view(&Default::default());
+        let relit_view = tex_relit.create_view(&Default::default());
+        let cas_view = tex_cas.create_view(&Default::default());
+        let final_view = tex_final.create_view(&Default::default());
+
+        // Build per-node uniforms & bind groups for sequential multi-node Micro-Grading
+        let enabled_nodes: Vec<&ColorNode> = if view_mode == RenderViewMode::Raw || view_mode == RenderViewMode::Normals {
+            Vec::new()
+        } else {
+            color_dag.nodes.iter().filter(|n| n.enabled).collect()
+        };
+
+        let mut node_grade_bgs: Vec<wgpu::BindGroup> = Vec::new();
+        let mut last_grade_in_pong = false;
+
+        if enabled_nodes.is_empty() {
+            let bypass_u = pack_grade_uniforms(color_dag, RenderViewMode::Raw);
+            let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("grade_bypass_u"),
+                contents: bytemuck::bytes_of(&bypass_u),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
+            node_grade_bgs.push(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bg_grade_bypass"),
+                layout: &self.grade_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&mask_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&ping_view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: buf.as_entire_binding() },
+                ],
+            }));
+        } else {
+            for (idx, node) in enabled_nodes.iter().enumerate() {
+                let u_data = pack_single_node_uniforms(node, RenderViewMode::Graded);
+                let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("grade_node_u"),
+                    contents: bytemuck::bytes_of(&u_data),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let in_view = if idx == 0 {
+                    &src_view
+                } else if idx % 2 == 1 {
+                    &ping_view
+                } else {
+                    &pong_view
+                };
+                let out_view = if idx % 2 == 0 {
+                    last_grade_in_pong = false;
+                    &ping_view
+                } else {
+                    last_grade_in_pong = true;
+                    &pong_view
+                };
+                node_grade_bgs.push(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("bg_grade_node"),
+                    layout: &self.grade_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(in_view) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&mask_view) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(out_view) },
+                        wgpu::BindGroupEntry { binding: 3, resource: buf.as_entire_binding() },
+                    ],
+                }));
+            }
+            // Optional False Color inspection pass after all color nodes
+            if view_mode == RenderViewMode::FalseColor {
+                let fc_u = pack_grade_uniforms(color_dag, RenderViewMode::FalseColor);
+                let buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("grade_fc_u"),
+                    contents: bytemuck::bytes_of(&fc_u),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                });
+                let (in_v, out_v) = if last_grade_in_pong {
+                    last_grade_in_pong = false;
+                    (&pong_view, &ping_view)
+                } else {
+                    last_grade_in_pong = true;
+                    (&ping_view, &pong_view)
+                };
+                node_grade_bgs.push(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("bg_grade_fc"),
+                    layout: &self.grade_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(in_v) },
+                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&mask_view) },
+                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(out_v) },
+                        wgpu::BindGroupEntry { binding: 3, resource: buf.as_entire_binding() },
+                    ],
+                }));
+            }
+        }
 
-        let relight_u = pack_relight_uniforms(lights, view_mode == RenderViewMode::Normals);
+        let graded_view = if last_grade_in_pong { &pong_view } else { &ping_view };
+
+        let relight_u = pack_relight_uniforms(
+            if view_mode == RenderViewMode::Graded || view_mode == RenderViewMode::Normals { lights } else { &[] },
+            view_mode == RenderViewMode::Normals,
+        );
         let relight_buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("relight_uniforms"),
                 contents: bytemuck::bytes_of(&relight_u),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+
+        let cas_u = if view_mode == RenderViewMode::Graded {
+            pack_cas_uniforms(color_dag, vfx)
+        } else {
+            crate::color::CasUniforms { params: [0.0; 4] }
+        };
+        let cas_buf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("cas_uniforms"),
+                contents: bytemuck::bytes_of(&cas_u),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
 
@@ -240,7 +365,6 @@ impl GpuRenderer {
                 usage: wgpu::BufferUsages::UNIFORM,
             });
 
-        // Scopes storage buffer: (256 * 4 + 16) * 4 bytes = 4160 bytes
         let scopes_u32_count = 256 * 4 + 16;
         let scopes_byte_size = (scopes_u32_count * 4) as u64;
         let scopes_gpu_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -259,28 +383,11 @@ impl GpuRenderer {
             mapped_at_creation: false,
         });
 
-        let src_view = src_tex.create_view(&Default::default());
-        let normals_view = normals_tex.create_view(&Default::default());
-        let mask_view = mask_tex.create_view(&Default::default());
-        let graded_view = tex_graded.create_view(&Default::default());
-        let relit_view = tex_relit.create_view(&Default::default());
-        let final_view = tex_final.create_view(&Default::default());
-
-        let bg_grade = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bg_grade"),
-            layout: &self.grade_pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&src_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&graded_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: grade_buf.as_entire_binding() },
-            ],
-        });
-
         let bg_relight = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bg_relight"),
             layout: &self.relight_pipeline.get_bind_group_layout(0),
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&graded_view) },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(graded_view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&normals_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&mask_view) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&relit_view) },
@@ -288,11 +395,21 @@ impl GpuRenderer {
             ],
         });
 
+        let bg_cas = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_cas"),
+            layout: &self.cas_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&relit_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&cas_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: cas_buf.as_entire_binding() },
+            ],
+        });
+
         let bg_vfx = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bg_vfx"),
             layout: &self.vfx_pipeline.get_bind_group_layout(0),
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&relit_view) },
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&cas_view) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&final_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: vfx_buf.as_entire_binding() },
             ],
@@ -307,7 +424,6 @@ impl GpuRenderer {
             ],
         });
 
-        // Prepare aligned image readback buffer (Rgba16Float = 8 bytes/pixel)
         let bytes_per_pixel = 8u32;
         let unpadded_bpr = width * bytes_per_pixel;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -330,11 +446,17 @@ impl GpuRenderer {
         {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.grade_pipeline);
-            pass.set_bind_group(0, &bg_grade, &[]);
-            pass.dispatch_workgroups(wg_x, wg_y, 1);
+            for bg in &node_grade_bgs {
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
 
             pass.set_pipeline(&self.relight_pipeline);
             pass.set_bind_group(0, &bg_relight, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+
+            pass.set_pipeline(&self.cas_pipeline);
+            pass.set_bind_group(0, &bg_cas, &[]);
             pass.dispatch_workgroups(wg_x, wg_y, 1);
 
             pass.set_pipeline(&self.vfx_pipeline);

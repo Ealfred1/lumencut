@@ -159,7 +159,7 @@ impl McpServer {
                     "required": ["clip_id"],
                     "properties": { "clip_id": { "type": "string" }, "branch": { "type": "string" } }
                 }), None),
-                tool_def("color_light_upsert_grade_node", "Create or update a 32-bit float ACES/CDL/Primary Wheels/LUT color grading node on a clip.", json!({
+                tool_def("color_light_upsert_grade_node", "Create or update a 32-bit float ACES/CDL/Primary Wheels/LUT/Micro-Grading node (supports Subject/Background MaskRouting, feathered Power Windows, HSL Qualifiers, Hue-vs-Hue shift, Midtone Detail & GPU CAS Sharpening).", json!({
                     "type": "object",
                     "required": ["clip_id"],
                     "properties": {
@@ -172,6 +172,12 @@ impl McpServer {
                         "tint": { "type": "number" },
                         "saturation": { "type": "number" },
                         "highlight_rolloff": { "type": "number" },
+                        "hue_shift_deg": { "type": "number" },
+                        "midtone_detail": { "type": "number" },
+                        "cas_sharpen": { "type": "number" },
+                        "mask_routing": { "type": "string", "enum": ["full_frame", "subject_only", "background_only"] },
+                        "power_window": { "type": "object" },
+                        "hsl_qualifier": { "type": "object" },
                         "lift": { "type": "array", "items": { "type": "number" } },
                         "gamma": { "type": "array", "items": { "type": "number" } },
                         "gain": { "type": "array", "items": { "type": "number" } },
@@ -816,6 +822,30 @@ impl McpServer {
             if let Some(lut) = args.get("lut_path").and_then(|x| x.as_str()) {
                 node.lut_path = Some(lut.to_string());
             }
+            if let Some(v) = args.get("hue_shift_deg").and_then(|x| x.as_f64()) {
+                node.hue_shift_deg = v as f32;
+            }
+            if let Some(v) = args.get("midtone_detail").and_then(|x| x.as_f64()) {
+                node.midtone_detail = v as f32;
+            }
+            if let Some(v) = args.get("cas_sharpen").and_then(|x| x.as_f64()) {
+                node.cas_sharpen = v as f32;
+            }
+            if let Some(r) = args.get("mask_routing") {
+                if let Ok(parsed) = serde_json::from_value(r.clone()) {
+                    node.mask_routing = parsed;
+                }
+            }
+            if let Some(pw) = args.get("power_window") {
+                if let Ok(parsed) = serde_json::from_value(pw.clone()) {
+                    node.power_window = Some(parsed);
+                }
+            }
+            if let Some(hsl) = args.get("hsl_qualifier") {
+                if let Ok(parsed) = serde_json::from_value(hsl.clone()) {
+                    node.hsl_qualifier = Some(parsed);
+                }
+            }
             Ok(())
         })?;
 
@@ -884,6 +914,8 @@ impl McpServer {
             "paper_tear" => ShaderEffectKind::PaperTear,
             "halftone" => ShaderEffectKind::Halftone,
             "chromatic_aberration" => ShaderEffectKind::ChromaticAberration,
+            "sharpen" => ShaderEffectKind::Sharpen,
+            "clarity" => ShaderEffectKind::Clarity,
             _ => ShaderEffectKind::Vignette,
         };
         let mut store = self.store.lock().unwrap();

@@ -5,13 +5,22 @@ struct GradeUniforms {
     offset_sat: vec4<f32>,      // xyz = offset, w = saturation
     wb_rolloff: vec4<f32>,      // x = temp_shift, y = tint, z = highlight_rolloff, w = view_mode (0=graded,1=false_color,2=raw)
     cdl_slope: vec4<f32>,       // xyz = slope, w = enabled
-    cdl_offset: vec4<f32>,      // xyz = offset, w = lut_intensity
-    cdl_power: vec4<f32>,       // xyz = power, w = working_space (0=ACEScct, 1=Rec709)
+    cdl_offset: vec4<f32>,      // xyz = offset, w = hue_shift_deg
+    cdl_power: vec4<f32>,       // xyz = power, w = mask_routing (0=full, 1=subject_only, 2=background_only)
+    // Micro-grading Power Window
+    pw_geom: vec4<f32>,         // x=cx, y=cy, z=rx, w=ry
+    pw_opts: vec4<f32>,         // x=enabled, y=shape (0=ellipse,1=linear), z=feather, w=invert (and rot packed via sin/cos below)
+    pw_rot: vec4<f32>,          // x=cos(rot), y=sin(rot), z=0, w=0
+    // Micro-grading HSL Qualifier
+    hsl_hue: vec4<f32>,         // x=enabled, y=hue_center_deg, z=hue_width_deg, w=softness
+    hsl_sat_luma: vec4<f32>,    // x=sat_min, y=sat_max, z=luma_min, w=luma_max
+    hsl_opts: vec4<f32>,        // x=invert, y=0, z=0, w=0
 };
 
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
-@group(0) @binding(1) var out_tex: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(2) var<uniform> u: GradeUniforms;
+@group(0) @binding(1) var mask_tex: texture_2d<f32>;
+@group(0) @binding(2) var out_tex: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(3) var<uniform> u: GradeUniforms;
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
@@ -25,21 +34,36 @@ fn luma_709(c: vec3<f32>) -> f32 {
     return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
+fn rgb_to_hsv(c: vec3<f32>) -> vec3<f32> {
+    let k = vec4<f32>(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    let p = mix(vec4<f32>(c.bg, k.wz), vec4<f32>(c.gb, k.xy), step(c.b, c.g));
+    let q = mix(vec4<f32>(p.xyw, c.r), vec4<f32>(c.r, p.yzx), step(p.x, c.r));
+    let d = q.x - min(q.w, q.y);
+    let e = 1.0e-6;
+    return vec3<f32>(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+}
+
+fn hsv_to_rgb(c: vec3<f32>) -> vec3<f32> {
+    let k = vec4<f32>(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+    let p = abs(fract(c.xxx + k.xyz) * 6.0 - k.www);
+    return c.z * mix(k.xxx, clamp(p - k.xxx, vec3<f32>(0.0), vec3<f32>(1.0)), c.y);
+}
+
 fn false_color_map(ire: f32) -> vec3<f32> {
     if (ire < 0.03) {
-        return vec3<f32>(0.36, 0.08, 0.62); // crushed black (purple)
+        return vec3<f32>(0.36, 0.08, 0.62);
     } else if (ire < 0.12) {
-        return vec3<f32>(0.08, 0.28, 0.82); // deep shadow (blue)
+        return vec3<f32>(0.08, 0.28, 0.82);
     } else if (ire < 0.26) {
-        return vec3<f32>(0.10, 0.62, 0.78); // low mid (cyan)
+        return vec3<f32>(0.10, 0.62, 0.78);
     } else if (ire < 0.48) {
-        return vec3<f32>(0.22, 0.72, 0.30); // middle grey (green)
+        return vec3<f32>(0.22, 0.72, 0.30);
     } else if (ire < 0.70) {
-        return vec3<f32>(0.88, 0.56, 0.68); // skin tone zone 50-70 IRE (pink)
+        return vec3<f32>(0.88, 0.56, 0.68);
     } else if (ire < 0.92) {
-        return vec3<f32>(0.94, 0.84, 0.18); // bright highlight (yellow)
+        return vec3<f32>(0.94, 0.84, 0.18);
     } else {
-        return vec3<f32>(0.92, 0.12, 0.12); // clipping >92 IRE (red)
+        return vec3<f32>(0.92, 0.12, 0.12);
     }
 }
 
@@ -53,6 +77,49 @@ fn soft_highlight_rolloff(c: vec3<f32>, knee: f32) -> vec3<f32> {
     return select(c, compressed, c > vec3<f32>(threshold));
 }
 
+fn eval_power_window(uv: vec2<f32>) -> f32 {
+    if (u.pw_opts.x < 0.5) {
+        return 1.0;
+    }
+    let rel = uv - u.pw_geom.xy;
+    let rot = vec2<f32>(
+        rel.x * u.pw_rot.x - rel.y * u.pw_rot.y,
+        rel.x * u.pw_rot.y + rel.y * u.pw_rot.x
+    );
+    let feather = max(u.pw_opts.z, 0.01);
+    var m = 1.0;
+    if (u.pw_opts.y < 0.5) {
+        // Feathered ellipse
+        let d = length(vec2<f32>(rot.x / max(u.pw_geom.z, 0.01), rot.y / max(u.pw_geom.w, 0.01)));
+        m = 1.0 - smoothstep(1.0 - feather, 1.0 + feather, d);
+    } else {
+        // Linear gradient ramp along rotated Y
+        m = smoothstep(-feather, feather, rot.y);
+    }
+    return select(m, 1.0 - m, u.pw_opts.w > 0.5);
+}
+
+fn eval_hsl_qualifier(rgb: vec3<f32>) -> f32 {
+    if (u.hsl_hue.x < 0.5) {
+        return 1.0;
+    }
+    let hsv = rgb_to_hsv(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
+    let hue_deg = hsv.x * 360.0;
+    let diff = abs(hue_deg - u.hsl_hue.y);
+    let ang_dist = min(diff, 360.0 - diff);
+    let soft = max(u.hsl_hue.w, 0.01);
+
+    let w_hue = 1.0 - smoothstep(u.hsl_hue.z, u.hsl_hue.z + soft * 60.0, ang_dist);
+    let w_sat = smoothstep(u.hsl_sat_luma.x - soft, u.hsl_sat_luma.x + soft, hsv.y)
+        * (1.0 - smoothstep(u.hsl_sat_luma.y - soft, u.hsl_sat_luma.y + soft, hsv.y));
+    let luma = luma_709(rgb);
+    let w_lum = smoothstep(u.hsl_sat_luma.z - soft, u.hsl_sat_luma.z + soft, luma)
+        * (1.0 - smoothstep(u.hsl_sat_luma.w - soft, u.hsl_sat_luma.w + soft, luma));
+
+    let m = clamp(w_hue * w_sat * w_lum, 0.0, 1.0);
+    return select(m, 1.0 - m, u.hsl_opts.x > 0.5);
+}
+
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = textureDimensions(src_tex);
@@ -61,6 +128,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+    let uv = (vec2<f32>(f32(gid.x), f32(gid.y)) + vec2<f32>(0.5)) / vec2<f32>(f32(dims.x), f32(dims.y));
     let raw_px = textureLoad(src_tex, coord, 0);
 
     // Raw bypass mode
@@ -69,12 +137,33 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    // Move into scene-linear float working domain
+    // False color inspection pass (evaluated on final signal)
+    if (u.wb_rolloff.w > 0.5 && u.wb_rolloff.w < 1.5) {
+        let fc = false_color_map(luma_709(clamp(raw_px.rgb, vec3<f32>(0.0), vec3<f32>(1.0))));
+        textureStore(out_tex, coord, vec4<f32>(fc, raw_px.a));
+        return;
+    }
+
+    // Compute combined selective micro-grading matte: MaskRouting * PowerWindow * HSL Qualifier
+    let subj_mask = textureLoad(mask_tex, coord, 0).r;
+    var sel = 1.0;
+    let routing = u.cdl_power.w;
+    if (routing > 0.5 && routing < 1.5) {
+        sel = subj_mask; // SubjectOnly
+    } else if (routing >= 1.5) {
+        sel = 1.0 - subj_mask; // BackgroundOnly
+    }
+    sel = sel * eval_power_window(uv) * eval_hsl_qualifier(raw_px.rgb);
+
+    if (sel <= 0.001) {
+        textureStore(out_tex, coord, raw_px);
+        return;
+    }
+
     var col = srgb_to_linear(raw_px.rgb);
 
     // 1. Exposure in photographic stops
-    let exp_mult = exp2(u.lift_exposure.w);
-    col = col * exp_mult;
+    col = col * exp2(u.lift_exposure.w);
 
     // 2. White Balance (Kelvin warm/cool shift + Green/Magenta tint)
     let temp = u.wb_rolloff.x;
@@ -96,19 +185,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pivot = u.gain_pivot.w;
     log_c = (log_c - vec3<f32>(pivot)) * u.gamma_contrast.w + vec3<f32>(pivot);
 
-    // 6. Saturation
+    // 6. Optional surgical Hue-vs-Hue secondary shift
+    if (abs(u.cdl_offset.w) > 0.05) {
+        var hsv = rgb_to_hsv(clamp(log_c, vec3<f32>(0.0), vec3<f32>(1.0)));
+        hsv.x = fract(hsv.x + u.cdl_offset.w / 360.0);
+        log_c = hsv_to_rgb(hsv);
+    }
+
+    // 7. Saturation
     let y = luma_709(log_c);
     log_c = mix(vec3<f32>(y), log_c, u.offset_sat.w);
 
-    // 7. Smooth highlight roll-off (cinema shoulder)
+    // 8. Cinema highlight roll-off shoulder
     log_c = soft_highlight_rolloff(max(log_c, vec3<f32>(0.0)), u.wb_rolloff.z);
 
-    // False color inspection mode
-    if (u.wb_rolloff.w > 0.5 && u.wb_rolloff.w < 1.5) {
-        let fc = false_color_map(luma_709(log_c));
-        textureStore(out_tex, coord, vec4<f32>(fc, raw_px.a));
-        return;
-    }
-
-    textureStore(out_tex, coord, vec4<f32>(clamp(log_c, vec3<f32>(0.0), vec3<f32>(1.5)), raw_px.a));
+    let final_rgb = mix(raw_px.rgb, clamp(log_c, vec3<f32>(0.0), vec3<f32>(1.5)), sel);
+    textureStore(out_tex, coord, vec4<f32>(final_rgb, raw_px.a));
 }

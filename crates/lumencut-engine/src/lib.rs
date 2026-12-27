@@ -82,6 +82,78 @@ mod tests {
     }
 
     #[test]
+    fn micro_color_grading_power_window_hsl_and_cas_sharpen() {
+        use lumencut_scene::{ColorNode, HslQualifier, MaskRouting, PowerWindow, PowerWindowShape};
+        let renderer = GpuRenderer::new_headless().expect("Metal GPU");
+
+        // Split test image: left half pure red (hue 0 deg), right half pure blue (hue 240 deg)
+        let mut img = RgbaImage::new(128, 128);
+        for y in 0..128 {
+            for x in 0..128 {
+                if x < 64 {
+                    img.put_pixel(x, y, Rgba([200, 40, 40, 255]));
+                } else {
+                    img.put_pixel(x, y, Rgba([40, 60, 200, 255]));
+                }
+            }
+        }
+
+        // Node 1: HSL Qualifier isolating ONLY red (0 deg +/- 30 deg) -> shift hue +120 deg (to green)
+        let mut hsl_node = ColorNode::primary_default("Red Shirt Qualifier");
+        hsl_node.hsl_qualifier = Some(HslQualifier {
+            enabled: true,
+            hue_center_deg: 0.0,
+            hue_width_deg: 30.0,
+            sat_min: 0.25,
+            sat_max: 1.0,
+            luma_min: 0.05,
+            luma_max: 0.95,
+            softness: 0.05,
+            invert: false,
+        });
+        hsl_node.hue_shift_deg = 120.0;
+        hsl_node.cas_sharpen = 0.65;
+        hsl_node.midtone_detail = 0.35;
+
+        // Node 2: Power Window ellipse on bottom-right corner boosting exposure
+        let mut pw_node = ColorNode::primary_default("Power Window");
+        pw_node.power_window = Some(PowerWindow {
+            enabled: true,
+            shape: PowerWindowShape::Ellipse,
+            center_x: 0.85,
+            center_y: 0.85,
+            radius_x: 0.12,
+            radius_y: 0.12,
+            rotation_deg: 0.0,
+            feather: 0.1,
+            invert: false,
+        });
+        pw_node.exposure_stops = 1.0;
+        pw_node.mask_routing = MaskRouting::FullFrame;
+
+        let dag = ColorDag {
+            nodes: vec![hsl_node, pw_node],
+            ..ColorDag::default()
+        };
+
+        let out = renderer
+            .process_frame(&img, None, None, &dag, &[], &[], RenderViewMode::Graded, 1.0)
+            .expect("Multi-node micro grade + CAS render");
+
+        // Left red region should have shifted predominantly green (g > r)
+        let left_px = out.image.get_pixel(24, 64);
+        assert!(left_px[1] > left_px[0] + 50, "HSL qualifier should shift red -> green, got {:?}", left_px);
+
+        // Top-right blue region (outside power window & outside red HSL) must stay blue
+        let top_right = out.image.get_pixel(96, 16);
+        assert!(top_right[2] > 170 && top_right[0] < 65, "Untargeted blue should remain untouched, got {:?}", top_right);
+
+        // Bottom-right blue region (inside power window) must be noticeably brighter than top-right
+        let bot_right = out.image.get_pixel(108, 108);
+        assert!(bot_right[2] > top_right[2] + 20, "Power window should brighten corner, got {:?} vs {:?}", bot_right, top_right);
+    }
+
+    #[test]
     fn fail_closed_qc_catches_silent_damage_flash_cut_and_safe_zone_collision() {
         let mut project = Project::new("QC Test", 1080, 1920, 30.0);
         // 1. Muted bus (silent damage)
