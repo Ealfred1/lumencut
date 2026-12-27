@@ -131,6 +131,48 @@ impl AnimatedTransform {
             ..Default::default()
         }
     }
+
+    /// Subtle organic cinema handheld camera breathing (breaks static AI tripod lock with zero edge clipping).
+    /// Note: x/y are in output pixel offsets (scaled safely inside `base_scale >= 1.045` overscan margin).
+    pub fn handheld_drift(base_scale: f32, amp: f32, duration_s: f64) -> Self {
+        let d = duration_s.max(1.5);
+        let s0 = base_scale.max(1.045);
+        let a = amp.clamp(0.2, 2.0);
+        Self {
+            scale: KeyframeTrack {
+                keyframes: vec![
+                    Keyframe { time_s: 0.0,      value: s0,             easing: EasingKind::Linear },
+                    Keyframe { time_s: d * 0.42, value: s0 + 0.012 * a, easing: EasingKind::EaseInOut },
+                    Keyframe { time_s: d * 0.80, value: s0 + 0.006 * a, easing: EasingKind::EaseInOut },
+                    Keyframe { time_s: d,        value: s0 + 0.018 * a, easing: EasingKind::EaseInOut },
+                ],
+            },
+            x: KeyframeTrack {
+                keyframes: vec![
+                    Keyframe { time_s: 0.0,      value: -4.5 * a, easing: EasingKind::Linear },
+                    Keyframe { time_s: d * 0.30, value:  7.0 * a, easing: EasingKind::EaseInOut },
+                    Keyframe { time_s: d * 0.68, value: -6.5 * a, easing: EasingKind::EaseInOut },
+                    Keyframe { time_s: d,        value:  4.0 * a, easing: EasingKind::EaseInOut },
+                ],
+            },
+            y: KeyframeTrack {
+                keyframes: vec![
+                    Keyframe { time_s: 0.0,      value:  3.5 * a, easing: EasingKind::Linear },
+                    Keyframe { time_s: d * 0.35, value: -5.5 * a, easing: EasingKind::EaseInOut },
+                    Keyframe { time_s: d * 0.72, value:  4.5 * a, easing: EasingKind::EaseInOut },
+                    Keyframe { time_s: d,        value: -2.5 * a, easing: EasingKind::EaseInOut },
+                ],
+            },
+            rotation_deg: KeyframeTrack {
+                keyframes: vec![
+                    Keyframe { time_s: 0.0,      value: -0.22 * a, easing: EasingKind::Linear },
+                    Keyframe { time_s: d * 0.45, value:  0.26 * a, easing: EasingKind::EaseInOut },
+                    Keyframe { time_s: d,        value: -0.12 * a, easing: EasingKind::EaseInOut },
+                ],
+            },
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

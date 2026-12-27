@@ -188,6 +188,7 @@ pub fn render_timeline_to_mp4(
     let mut mask_cache: HashMap<String, RgbaImage> = HashMap::new();
     let mut normal_cache: HashMap<String, RgbaImage> = HashMap::new();
     let mut active_decoder: Option<(String, ClipDecoder)> = None;
+    let mut active_mask_decoder: Option<(String, ClipDecoder)> = None;
     let mut prev_clip_tail: Option<RgbaImage> = None;
     let mut last_clip_id: Option<String> = None;
 
@@ -215,6 +216,7 @@ pub fn render_timeline_to_mp4(
             };
             if need_open {
                 active_decoder = None;
+                active_mask_decoder = None;
                 if let Some(asset) = project.media_assets.get(&clip.media_asset_id) {
                     let src_path = Path::new(&asset.source_path);
                     if src_path.exists() {
@@ -227,6 +229,27 @@ pub fn render_timeline_to_mp4(
                             fps,
                         ) {
                             active_decoder = Some((clip.id.clone(), dec));
+                        }
+                    }
+                }
+                // Open lockstep streaming per-frame video mask decoder if subject_mask_id is a video (.mp4/.mov/.mkv)
+                if let Some(mp) = &clip.vfx_dag.subject_mask_id {
+                    let mask_path = Path::new(mp);
+                    let is_video_mask = mask_path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "mov" | "mkv" | "webm"))
+                        .unwrap_or(false);
+                    if is_video_mask && mask_path.exists() {
+                        if let Ok(mdec) = ClipDecoder::open(
+                            mask_path,
+                            clip.source_range.start_time.to_seconds(),
+                            clip.source_range.duration.to_seconds(),
+                            w,
+                            h,
+                            fps,
+                        ) {
+                            active_mask_decoder = Some((clip.id.clone(), mdec));
                         }
                     }
                 }
@@ -251,17 +274,32 @@ pub fn render_timeline_to_mp4(
                 }
             }
 
-            // Load cached mask / normal maps lazily if configured
-            if let Some(mp) = &clip.vfx_dag.subject_mask_id {
-                if !mask_cache.contains_key(mp) && Path::new(mp).exists() {
-                    if let Ok(img) = image::open(mp) {
-                        mask_cache.insert(
-                            mp.clone(),
-                            image::imageops::resize(&img.to_rgba8(), w, h, image::imageops::FilterType::Triangle),
-                        );
+            // Load per-frame moving video mask OR static PNG mask, transformed identically to video frame!
+            let dynamic_mask_frame: Option<RgbaImage> = if let Some((_, mdec)) = &mut active_mask_decoder {
+                let raw_m = mdec.next_frame();
+                Some(apply_transform_2d(&raw_m, &xform))
+            } else {
+                if let Some(mp) = &clip.vfx_dag.subject_mask_id {
+                    let is_vid = Path::new(mp)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "mov" | "mkv" | "webm"))
+                        .unwrap_or(false);
+                    if !is_vid && !mask_cache.contains_key(mp) && Path::new(mp).exists() {
+                        if let Ok(img) = image::open(mp) {
+                            mask_cache.insert(
+                                mp.clone(),
+                                image::imageops::resize(&img.to_rgba8(), w, h, image::imageops::FilterType::Triangle),
+                            );
+                        }
                     }
                 }
-            }
+                clip.vfx_dag
+                    .subject_mask_id
+                    .as_ref()
+                    .and_then(|k| mask_cache.get(k))
+                    .map(|m| apply_transform_2d(m, &xform))
+            };
             if let Some(np) = &clip.vfx_dag.depth_normal_cache_id {
                 if !normal_cache.contains_key(np) && Path::new(np).exists() {
                     if let Ok(img) = image::open(np) {
@@ -272,11 +310,7 @@ pub fn render_timeline_to_mp4(
                     }
                 }
             }
-            let subj_mask = clip
-                .vfx_dag
-                .subject_mask_id
-                .as_ref()
-                .and_then(|k| mask_cache.get(k));
+            let subj_mask = dynamic_mask_frame.as_ref();
             let normal_map = clip
                 .vfx_dag
                 .depth_normal_cache_id
@@ -512,14 +546,22 @@ fn render_audio_master_wav(project: &Project, total_dur_s: f64, out_wav: &Path) 
                             has_dialogue = true;
                             &mut dialogue_stem
                         };
+                        let fade_f = (sr as usize / 40).min(dur_f / 4).max(1); // 25ms de-click micro-fade
                         for f in 0..dur_f {
                             let sf = src_start_f + f;
                             let df = dst_start_f + f;
                             if sf >= src_total_f || df >= total_frames {
                                 break;
                             }
-                            let l = samples[sf * ch_u] * gain_lin;
-                            let r = if ch_u >= 2 { samples[sf * ch_u + 1] * gain_lin } else { l };
+                            let env_in = if f < fade_f { f as f32 / fade_f as f32 } else { 1.0 };
+                            let env_out = if f + fade_f > dur_f {
+                                (dur_f - f) as f32 / fade_f as f32
+                            } else {
+                                1.0
+                            };
+                            let env = env_in.min(env_out);
+                            let l = samples[sf * ch_u] * gain_lin * env;
+                            let r = if ch_u >= 2 { samples[sf * ch_u + 1] * gain_lin * env } else { l };
                             target[df * 2] += l;
                             target[df * 2 + 1] += r;
                         }

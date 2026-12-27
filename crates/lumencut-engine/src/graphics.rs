@@ -2,12 +2,14 @@ use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use anyhow::{anyhow, Context, Result};
 use image::{Rgba, RgbaImage};
 use lumencut_scene::{GraphicLayer, GraphicLayerKind};
-use std::path::Path;
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use taffy::prelude::*;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Transform};
 
 static SYSTEM_BOLD_FONT: OnceLock<Option<FontVec>> = OnceLock::new();
+static PNG_STICKER_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<RgbaImage>>>> = OnceLock::new();
 
 fn load_system_bold_font() -> Option<&'static FontVec> {
     SYSTEM_BOLD_FONT
@@ -142,14 +144,24 @@ pub fn composite_graphic_layers(
                 GraphicLayerKind::CutoutSticker => {
                     if let Some(path) = &layer.asset_path {
                         if Path::new(path).exists() {
-                            draw_png_sticker(
-                                &mut pixmap,
-                                Path::new(path),
-                                layer.x_norm,
-                                layer.y_norm,
-                                eff_scale,
-                                layer.opacity,
-                            )?;
+                            if layer.animation_preset == "phone_card_spring" || layer.animation_preset == "slide_up_spring" {
+                                draw_phone_ui_card(
+                                    &mut pixmap,
+                                    Path::new(path),
+                                    layer,
+                                    elapsed,
+                                    (layer.duration_s as f32 - elapsed).max(0.0),
+                                )?;
+                            } else {
+                                draw_png_sticker(
+                                    &mut pixmap,
+                                    Path::new(path),
+                                    layer.x_norm,
+                                    layer.y_norm,
+                                    eff_scale,
+                                    layer.opacity,
+                                )?;
+                            }
                             drew_any = true;
                         }
                     }
@@ -428,6 +440,177 @@ fn draw_svg_onto_pixmap(
     Ok(())
 }
 
+fn load_cached_rgba(png_path: &Path) -> Result<Arc<RgbaImage>> {
+    let cache = PNG_STICKER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(found) = guard.get(png_path) {
+            return Ok(Arc::clone(found));
+        }
+    }
+    let img = Arc::new(
+        image::open(png_path)
+            .with_context(|| format!("Open sticker {}", png_path.display()))?
+            .to_rgba8(),
+    );
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(png_path.to_path_buf(), Arc::clone(&img));
+    }
+    Ok(img)
+}
+
+fn push_rounded_rect(pb: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32, r_in: f32) {
+    let r = r_in.min(w * 0.48).min(h * 0.48).max(1.0);
+    let k = r * 0.55228475;
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+}
+
+/// Draw a sleek titanium iPhone-bezel floating UI mockup with rounded clipping, soft 3D drop shadow,
+/// Dynamic Island pill, and spring slide-in / ease-out exit animation (100% native Rust tiny-skia).
+fn draw_phone_ui_card(
+    pixmap: &mut Pixmap,
+    png_path: &Path,
+    layer: &GraphicLayer,
+    elapsed_s: f32,
+    remaining_s: f32,
+) -> Result<()> {
+    let img = load_cached_rgba(png_path)?;
+    let cw = pixmap.width() as f32;
+    let ch = pixmap.height() as f32;
+
+    // Spring slide-in (0..0.32s) & smooth ease-out exit (last 0.24s)
+    let enter_t = (elapsed_s / 0.32).clamp(0.0, 1.0);
+    let enter_ease = 1.0 - (1.0 - enter_t).powi(3);
+    let enter_overshoot = (enter_t * std::f32::consts::PI).sin() * 0.025 * (1.0 - enter_t);
+    let exit_t = (remaining_s / 0.24).clamp(0.0, 1.0);
+    let exit_ease = exit_t * exit_t * (3.0 - 2.0 * exit_t);
+
+    let eff_alpha = (layer.opacity * enter_ease * exit_ease).clamp(0.0, 1.0);
+    if eff_alpha <= 0.01 {
+        return Ok(());
+    }
+    let slide_y = (1.0 - enter_ease) * ch * 0.08 + (1.0 - exit_ease) * ch * 0.05;
+    let eff_scale = (layer.scale * (0.92 + 0.08 * enter_ease + enter_overshoot)).max(0.05);
+
+    // Target phone width = eff_scale * canvas_width (e.g. scale=0.44 => 44% of 1080p frame width)
+    let target_screen_w = (cw * eff_scale).clamp(140.0, cw * 0.84);
+    let aspect = (img.height() as f32) / (img.width().max(1) as f32);
+    let target_screen_h = (target_screen_w * aspect).min(ch * 0.72);
+    let screen_w = (target_screen_h / aspect).min(target_screen_w);
+    let screen_h = screen_w * aspect;
+
+    let bezel = (screen_w * 0.032).clamp(6.0, 18.0);
+    let outer_w = screen_w + bezel * 2.0;
+    let outer_h = screen_h + bezel * 2.0;
+    let outer_r = (outer_w * 0.11).clamp(18.0, 52.0);
+    let inner_r = (outer_r - bezel * 0.85).max(10.0);
+
+    let cx = layer.x_norm * cw;
+    let cy = layer.y_norm * ch + slide_y;
+    let ox = cx - outer_w * 0.5;
+    let oy = cy - outer_h * 0.5;
+
+    // 1. Multi-layer soft 3D elevation drop shadow
+    for (step, (spread, dy, a)) in [(22.0f32, 24.0f32, 0.16f32), (12.0, 14.0, 0.22), (5.0, 6.0, 0.28)].iter().enumerate() {
+        let _ = step;
+        let mut spb = PathBuilder::new();
+        push_rounded_rect(&mut spb, ox - spread, oy - spread * 0.4 + dy, outer_w + spread * 2.0, outer_h + spread * 1.4, outer_r + spread * 0.4);
+        if let Some(sp) = spb.finish() {
+            let mut spaint = Paint::default();
+            spaint.set_color(Color::from_rgba(0.02, 0.03, 0.06, a * eff_alpha).unwrap());
+            pixmap.fill_path(&sp, &spaint, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+
+    // 2. Titanium outer metallic rim + matte obsidian phone body
+    let mut rim_pb = PathBuilder::new();
+    push_rounded_rect(&mut rim_pb, ox - 2.0, oy - 2.0, outer_w + 4.0, outer_h + 4.0, outer_r + 2.0);
+    if let Some(p) = rim_pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba(0.36, 0.39, 0.46, 0.90 * eff_alpha).unwrap());
+        pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+    let mut body_pb = PathBuilder::new();
+    push_rounded_rect(&mut body_pb, ox, oy, outer_w, outer_h, outer_r);
+    if let Some(p) = body_pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba(0.06, 0.07, 0.09, 0.98 * eff_alpha).unwrap());
+        pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+
+    // 3. Resize & clip the actual SOAVerify screenshot cleanly to inner rounded corners
+    let sw = screen_w.round().max(16.0) as u32;
+    let sh = screen_h.round().max(16.0) as u32;
+    let resized = image::imageops::resize(&*img, sw, sh, image::imageops::FilterType::Triangle);
+    let mut screen_pm = Pixmap::new(sw, sh).ok_or_else(|| anyhow!("Phone screen pixmap alloc"))?;
+    let sx_f = sw as f32;
+    let sy_f = sh as f32;
+    for y in 0..sh {
+        for x in 0..sw {
+            // Analytical rounded-rectangle AA corner alpha
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            let dx = (inner_r - fx).max(fx - (sx_f - inner_r)).max(0.0);
+            let dy = (inner_r - fy).max(fy - (sy_f - inner_r)).max(0.0);
+            let corner_d = (dx * dx + dy * dy).sqrt();
+            let corner_a = (inner_r - corner_d + 0.5).clamp(0.0, 1.0);
+            if corner_a <= 0.01 {
+                continue;
+            }
+            let px = resized.get_pixel(x, y);
+            let a_u8 = ((px[3] as f32) * corner_a).round().clamp(0.0, 255.0) as u8;
+            let af = a_u8 as f32 / 255.0;
+            if let Some(pm) = tiny_skia::PremultipliedColorU8::from_rgba(
+                (px[0] as f32 * af) as u8,
+                (px[1] as f32 * af) as u8,
+                (px[2] as f32 * af) as u8,
+                a_u8,
+            ) {
+                screen_pm.pixels_mut()[(y * sw + x) as usize] = pm;
+            }
+        }
+    }
+
+    let mut paint = PixmapPaint::default();
+    paint.opacity = eff_alpha;
+    pixmap.draw_pixmap(
+        0,
+        0,
+        screen_pm.as_ref(),
+        &paint,
+        Transform::from_translate(ox + bezel, oy + bezel),
+        None,
+    );
+
+    // 4. Subtle top Dynamic Island speaker pill for realistic phone framing
+    let pill_w = screen_w * 0.24;
+    let pill_h = (screen_w * 0.048).clamp(8.0, 20.0);
+    let mut dp = PathBuilder::new();
+    push_rounded_rect(
+        &mut dp,
+        cx - pill_w * 0.5,
+        oy + bezel + pill_h * 0.45,
+        pill_w,
+        pill_h,
+        pill_h * 0.5,
+    );
+    if let Some(p) = dp.finish() {
+        let mut dpaint = Paint::default();
+        dpaint.set_color(Color::from_rgba(0.04, 0.05, 0.07, 0.94 * eff_alpha).unwrap());
+        pixmap.fill_path(&p, &dpaint, FillRule::Winding, Transform::identity(), None);
+    }
+
+    Ok(())
+}
+
 fn draw_png_sticker(
     pixmap: &mut Pixmap,
     png_path: &Path,
@@ -436,12 +619,16 @@ fn draw_png_sticker(
     scale: f32,
     opacity: f32,
 ) -> Result<()> {
-    let img = image::open(png_path)
-        .with_context(|| format!("Open sticker {}", png_path.display()))?
-        .to_rgba8();
+    let img = load_cached_rgba(png_path)?;
     let mut sticker = Pixmap::new(img.width(), img.height()).ok_or_else(|| anyhow!("Sticker pixmap alloc"))?;
     for (dst, px) in sticker.pixels_mut().iter_mut().zip(img.pixels()) {
-        if let Some(pm) = tiny_skia::PremultipliedColorU8::from_rgba(px[0], px[1], px[2], px[3]) {
+        let af = px[3] as f32 / 255.0;
+        if let Some(pm) = tiny_skia::PremultipliedColorU8::from_rgba(
+            (px[0] as f32 * af) as u8,
+            (px[1] as f32 * af) as u8,
+            (px[2] as f32 * af) as u8,
+            px[3],
+        ) {
             *dst = pm;
         }
     }

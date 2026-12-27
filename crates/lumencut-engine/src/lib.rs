@@ -4,6 +4,7 @@ pub mod graphics;
 pub mod media;
 pub mod qc;
 pub mod timeline_renderer;
+pub mod vision_matte;
 
 pub use color::{build_ffmpeg_grade_vf, kelvin_to_rgb, OcioManager, RenderViewMode};
 pub use gpu::{validate_all_wgsl_shaders, FrameRenderOutput, GpuRenderer, ScopesTelemetry};
@@ -15,6 +16,9 @@ pub use media::{
 pub use qc::{run_qc_gate, QcCheck, QcReport, QcSeverity};
 pub use timeline_renderer::{
     apply_transform_2d, render_timeline_to_mp4, TimelineExportOptions, TimelineRenderStats,
+};
+pub use vision_matte::{
+    ensure_vision_matte_binary, generate_image_person_mask, generate_video_person_mask,
 };
 
 #[cfg(test)]

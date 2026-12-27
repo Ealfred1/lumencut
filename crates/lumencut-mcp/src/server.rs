@@ -5,8 +5,9 @@ use base64::Engine;
 use image::{Rgba, RgbaImage};
 use lumencut_audio::{analyze_audio_metrics, detect_beat_grid, read_wav_f32};
 use lumencut_engine::{
-    extract_audio_wav, extract_frame_rgba, probe_media, render_timeline_to_mp4, run_qc_gate,
-    GpuRenderer, RenderViewMode, TimelineExportOptions,
+    extract_audio_wav, extract_frame_rgba, generate_image_person_mask, generate_video_person_mask,
+    probe_media, render_timeline_to_mp4, run_qc_gate, GpuRenderer, RenderViewMode,
+    TimelineExportOptions,
 };
 use lumencut_scene::{
     builtin_templates, export_otio_json, instantiate_motion_template, AlignedWord,
@@ -613,7 +614,13 @@ impl McpServer {
         let asset_id = asset.id.clone();
         let asset_name = asset.name.clone();
         let fps = asset.fps.max(24.0);
-        let dur = asset.duration_s.max(1.0 / fps);
+        let in_s = args.get("in_s").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0);
+        let max_avail = (asset.duration_s - in_s).max(1.0 / fps);
+        let dur = args
+            .get("duration_s")
+            .and_then(|v| v.as_f64())
+            .map(|d| d.clamp(1.0 / fps, max_avail))
+            .unwrap_or(max_avail);
         let mut clip_id = String::new();
 
         let mut store = self.store.lock().unwrap();
@@ -631,18 +638,23 @@ impl McpServer {
                     "bus_dialogue"
                 };
                 if let Some(track) = proj.timeline.tracks.iter_mut().find(|t| t.kind == target_kind) {
-                    let start_s = track
-                        .items
-                        .iter()
-                        .filter_map(|it| match it {
-                            TimelineItem::Clip(c) => Some(c.timeline_end_s()),
-                            _ => None,
-                        })
-                        .fold(0.0_f64, f64::max);
+                    let start_s = args
+                        .get("timeline_start_s")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or_else(|| {
+                            track
+                                .items
+                                .iter()
+                                .filter_map(|it| match it {
+                                    TimelineItem::Clip(c) => Some(c.timeline_end_s()),
+                                    _ => None,
+                                })
+                                .fold(0.0_f64, f64::max)
+                        });
                     let clip = Clip::new(
                         asset_name.clone(),
                         asset_id.clone(),
-                        TimeRange::from_seconds(0.0, dur, fps),
+                        TimeRange::from_seconds(in_s, dur, fps),
                         RationalTime::from_seconds(start_s, fps),
                         bus_id,
                     );
@@ -1143,15 +1155,19 @@ impl McpServer {
                 x_norm: args.get("x_norm").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32,
                 y_norm: args.get("y_norm").and_then(|v| v.as_f64()).unwrap_or(0.45) as f32,
                 scale: args.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
-                rotation_deg: 0.0,
-                opacity: 1.0,
-                text: None,
+                rotation_deg: args.get("rotation_deg").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                opacity: args.get("opacity").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                text: args.get("text").and_then(|v| v.as_str()).map(String::from),
                 font_family: None,
-                font_size_px: 48.0,
-                color_hex: "#F5F4F0".to_string(),
-                accent_hex: "#F59E0B".to_string(),
+                font_size_px: args.get("font_size_px").and_then(|v| v.as_f64()).unwrap_or(48.0) as f32,
+                color_hex: args.get("color_hex").and_then(|v| v.as_str()).unwrap_or("#F5F4F0").to_string(),
+                accent_hex: args.get("accent_hex").and_then(|v| v.as_str()).unwrap_or("#E85A34").to_string(),
                 asset_path: args.get("asset_path").and_then(|v| v.as_str()).map(String::from),
-                animation_preset: "spring_pop".to_string(),
+                animation_preset: args
+                    .get("animation_preset")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("spring_pop")
+                    .to_string(),
                 safe_zone,
             });
             Ok(())
@@ -1436,6 +1452,14 @@ impl McpServer {
                 },
                 ..Default::default()
             },
+            "handheld_drift" => {
+                let amp = args.get("amplitude").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                AnimatedTransform::handheld_drift(peak_scale.max(1.05), amp, dur.max(2.0))
+            }
+            "punch_in_hold" => {
+                let amp = args.get("amplitude").and_then(|v| v.as_f64()).unwrap_or(0.8) as f32;
+                AnimatedTransform::handheld_drift(peak_scale.max(1.13), amp, dur.max(2.0))
+            }
             _ => AnimatedTransform::spring_zoom_punch(peak_scale, dur),
         };
 
@@ -1608,23 +1632,82 @@ impl McpServer {
 
     async fn tool_track_mask(&self, branch: &str, args: &Value) -> Result<Value> {
         let clip_id = args["clip_id"].as_str().ok_or_else(|| anyhow!("Missing clip_id"))?;
-        let (img, _) = self.resolve_frame_and_clip(branch, args)?;
-        let frame_path = self.work_dir.join(format!("mask_src_{clip_id}.png"));
-        let mask_out = self.work_dir.join(format!("mask_{clip_id}.png"));
-        img.save(&frame_path)?;
+        let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("video");
 
-        let client = reqwest::Client::new();
-        let _ = client
-            .post(format!("{}/neural/subject-mask", self.sidecar_url))
-            .json(&json!({
-                "frame_path": frame_path.to_string_lossy(),
-                "out_png": mask_out.to_string_lossy(),
-                "points": args.get("points")
-            }))
-            .send()
-            .await;
+        // Resolve source video path for native Apple Neural Engine per-frame video matting
+        let src_video_opt: Option<PathBuf> = {
+            let store = self.store.lock().unwrap();
+            let proj = store.get_project(branch)?;
+            proj.find_clip(clip_id)
+                .and_then(|c| proj.media_assets.get(&c.media_asset_id))
+                .map(|a| PathBuf::from(&a.source_path))
+                .filter(|p| p.exists())
+        };
 
-        let mask_id = mask_out.to_string_lossy().to_string();
+        let mut backend_used = "sidecar";
+        let mask_id: String = if mode == "video" && cfg!(target_os = "macos") {
+            if let Some(src_vid) = src_video_opt {
+                // Content-addressed cache key by source path + file size so shared clips reuse masks instantly
+                let meta_len = std::fs::metadata(&src_vid).map(|m| m.len()).unwrap_or(0);
+                let mut hash: u64 = 14695981039346656037;
+                for b in format!("{}:{meta_len}", src_vid.display()).bytes() {
+                    hash ^= b as u64;
+                    hash = hash.wrapping_mul(1099511628211);
+                }
+                let mask_mp4 = self.work_dir.join(format!("ane_mask_{hash:016x}.mp4"));
+                if mask_mp4.exists() {
+                    backend_used = "apple_neural_engine_cached";
+                    mask_mp4.to_string_lossy().to_string()
+                } else {
+                    match generate_video_person_mask(&src_vid, &mask_mp4) {
+                        Ok(p) => {
+                            backend_used = "apple_neural_engine_video";
+                            p.to_string_lossy().to_string()
+                        }
+                        Err(_) => {
+                            // Fallback to single-frame image matte on ANE
+                            let (img, _) = self.resolve_frame_and_clip(branch, args)?;
+                            let frame_path = self.work_dir.join(format!("mask_src_{clip_id}.png"));
+                            let mask_out = self.work_dir.join(format!("mask_{clip_id}.png"));
+                            img.save(&frame_path)?;
+                            if generate_image_person_mask(&frame_path, &mask_out).is_ok() {
+                                backend_used = "apple_neural_engine_image";
+                            }
+                            mask_out.to_string_lossy().to_string()
+                        }
+                    }
+                }
+            } else {
+                let (img, _) = self.resolve_frame_and_clip(branch, args)?;
+                let frame_path = self.work_dir.join(format!("mask_src_{clip_id}.png"));
+                let mask_out = self.work_dir.join(format!("mask_{clip_id}.png"));
+                img.save(&frame_path)?;
+                let _ = generate_image_person_mask(&frame_path, &mask_out);
+                backend_used = "apple_neural_engine_image";
+                mask_out.to_string_lossy().to_string()
+            }
+        } else {
+            let (img, _) = self.resolve_frame_and_clip(branch, args)?;
+            let frame_path = self.work_dir.join(format!("mask_src_{clip_id}.png"));
+            let mask_out = self.work_dir.join(format!("mask_{clip_id}.png"));
+            img.save(&frame_path)?;
+            if cfg!(target_os = "macos") && generate_image_person_mask(&frame_path, &mask_out).is_ok() {
+                backend_used = "apple_neural_engine_image";
+            } else {
+                let client = reqwest::Client::new();
+                let _ = client
+                    .post(format!("{}/neural/subject-mask", self.sidecar_url))
+                    .json(&json!({
+                        "frame_path": frame_path.to_string_lossy(),
+                        "out_png": mask_out.to_string_lossy(),
+                        "points": args.get("points")
+                    }))
+                    .send()
+                    .await;
+            }
+            mask_out.to_string_lossy().to_string()
+        };
+
         let handle = self
             .store
             .lock()
@@ -1637,8 +1720,8 @@ impl McpServer {
             })?;
 
         Ok(tool_ok(
-            format!("Subject mask tracked & attached to clip {clip_id} ({})", handle.handle),
-            json!({ "state_handle": handle.handle, "mask_id": mask_id }),
+            format!("Subject mask tracked via {backend_used} & attached to clip {clip_id} ({})", handle.handle),
+            json!({ "state_handle": handle.handle, "mask_id": mask_id, "backend": backend_used }),
             Some(MASK_CLICK_PICKER_URI),
         ))
     }
