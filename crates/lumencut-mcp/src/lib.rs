@@ -112,5 +112,33 @@ mod tests {
             .await
             .unwrap();
         assert!(widget["result"]["contents"][0]["text"].as_str().unwrap().contains("A/B grade comparison"));
+
+        // 5. Keyframe animation + GPU Transition + Motion Template via MCP
+        let anim = srv
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                "params": { "name": "edit_animate_clip", "arguments": { "branch": "agent/cinematic", "clip_id": clip_id, "preset": "spring_zoom_punch", "peak_scale": 1.12 } }
+            }))
+            .await
+            .unwrap();
+        assert!(anim["result"]["content"][0]["text"].as_str().unwrap().contains("spring_zoom_punch"));
+
+        let tr = srv
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                "params": { "name": "edit_set_transition", "arguments": { "branch": "agent/cinematic", "clip_id": clip_id, "kind": "film_burn", "duration_s": 0.35 } }
+            }))
+            .await
+            .unwrap();
+        assert!(tr["result"]["content"][0]["text"].as_str().unwrap().contains("film_burn"));
+
+        let tpl = srv
+            .handle_jsonrpc(json!({
+                "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                "params": { "name": "edit_apply_motion_template", "arguments": { "branch": "agent/cinematic", "clip_id": clip_id, "template_id": "viral-hook-pill", "text": "LumenCut v1" } }
+            }))
+            .await
+            .unwrap();
+        assert!(tpl["result"]["content"][0]["text"].as_str().unwrap().contains("viral-hook-pill"));
     }
 }

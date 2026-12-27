@@ -9,7 +9,9 @@ use lumencut_engine::{
     GpuRenderer, RenderViewMode, TimelineExportOptions,
 };
 use lumencut_scene::{
-    export_otio_json, Clip, ColorNode, CrdtProjectStore, GraphicLayer, GraphicLayerKind, Project,
+    builtin_templates, export_otio_json, instantiate_motion_template, AlignedWord,
+    AnimatedTransform, Clip, ClipTransition, ColorNode, CrdtProjectStore, EasingKind,
+    GpuTransitionKind, GraphicLayer, GraphicLayerKind, Keyframe, KeyframeTrack, Project,
     RationalTime, ShaderEffect, ShaderEffectKind, StyleBlueprint, TimeRange,
     TimelineItem, TrackKind, VirtualLight, VirtualLightKind,
 };
@@ -247,6 +249,64 @@ impl McpServer {
                         "intensity": { "type": "number" }
                     }
                 }), Some(AB_GRADE_COMPARE_URI)),
+                tool_def("edit_cut_by_transcript", "Transcribe a clip locally (Whisper/VAD), cut out dead silences (>0.35s) and verbal fillers while preserving 100ms breath margins, ripple clips tightly, and optionally generate word-synced kinetic captions.", json!({
+                    "type": "object",
+                    "required": ["clip_id"],
+                    "properties": {
+                        "clip_id": { "type": "string" },
+                        "branch": { "type": "string" },
+                        "min_silence_s": { "type": "number" },
+                        "breath_margin_s": { "type": "number" },
+                        "remove_fillers": { "type": "boolean" },
+                        "auto_captions": { "type": "boolean" }
+                    }
+                }), None),
+                tool_def("edit_beat_sync_sequence", "Analyze a music track's BPM & beat grid, then cut and assemble multiple video clips cleanly onto exact beats/downbeats with optional spring zoom punches and Metal GPU transitions (film_burn, whip_pan, zoom_punch, paper_rip).", json!({
+                    "type": "object",
+                    "required": ["music_path"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "music_path": { "type": "string" },
+                        "clip_ids": { "type": "array", "items": { "type": "string" } },
+                        "beats_per_cut": { "type": "integer" },
+                        "transition_kind": { "type": "string", "enum": ["film_burn", "whip_pan", "zoom_punch", "cross_dissolve", "paper_rip"] },
+                        "add_zoom_punches": { "type": "boolean" }
+                    }
+                }), None),
+                tool_def("edit_animate_clip", "Apply smooth spring or cubic keyframe animations (zoom punch, slow push-in, slide-in, tilt, or custom keyframes) to any clip.", json!({
+                    "type": "object",
+                    "required": ["clip_id"],
+                    "properties": {
+                        "clip_id": { "type": "string" },
+                        "branch": { "type": "string" },
+                        "preset": { "type": "string", "enum": ["spring_zoom_punch", "slow_push_in", "slide_in_left", "gentle_tilt"] },
+                        "peak_scale": { "type": "number" },
+                        "duration_s": { "type": "number" }
+                    }
+                }), None),
+                tool_def("edit_set_transition", "Attach a native Metal GPU transition shader (film_burn, whip_pan, zoom_punch, cross_dissolve, paper_rip) to the start of a clip.", json!({
+                    "type": "object",
+                    "required": ["clip_id", "kind"],
+                    "properties": {
+                        "clip_id": { "type": "string" },
+                        "branch": { "type": "string" },
+                        "kind": { "type": "string", "enum": ["film_burn", "whip_pan", "zoom_punch", "cross_dissolve", "paper_rip"] },
+                        "duration_s": { "type": "number" }
+                    }
+                }), None),
+                tool_def("edit_apply_motion_template", "Instantiate a CapCut-style replaceable-slot Motion Template (viral-hook-pill, kinetic-karaoke-captions, behind-subject-hero-title, magazine-collage-callout) onto a clip.", json!({
+                    "type": "object",
+                    "required": ["clip_id", "template_id", "text"],
+                    "properties": {
+                        "clip_id": { "type": "string" },
+                        "branch": { "type": "string" },
+                        "template_id": { "type": "string" },
+                        "text": { "type": "string" },
+                        "start_s": { "type": "number" },
+                        "duration_s": { "type": "number" },
+                        "accent_hex": { "type": "string" }
+                    }
+                }), None),
                 tool_def("vfx_audio_track_subject_mask", "Generate a foreground subject alpha matte via the local neural sidecar for behind-subject captions & rim relighting.", json!({
                     "type": "object",
                     "required": ["clip_id"],
@@ -311,6 +371,7 @@ impl McpServer {
             json!({ "uri": "nle://timeline/active/otio", "name": "OpenTimelineIO (.otio) Interchange", "mimeType": "application/json" }),
             json!({ "uri": "nle://skills/catalog", "name": "Pro Editor Craft Skill Packs", "mimeType": "application/json" }),
             json!({ "uri": "nle://styles/catalog", "name": "Extracted Reference Style Blueprints", "mimeType": "application/json" }),
+            json!({ "uri": "nle://templates/catalog", "name": "Built-in CapCut-Style Motion Templates", "mimeType": "application/json" }),
             json!({ "uri": AB_GRADE_COMPARE_URI, "name": "A/B Grade Compare Widget", "mimeType": "text/html;profile=mcp-app" }),
             json!({ "uri": MASK_CLICK_PICKER_URI, "name": "SAM Mask Click Picker Widget", "mimeType": "text/html;profile=mcp-app" }),
             json!({ "uri": QC_AUDIT_CARD_URI, "name": "Fail-Closed QC Audit Card", "mimeType": "text/html;profile=mcp-app" }),
@@ -374,6 +435,7 @@ impl McpServer {
             }))?,
             "nle://timeline/active/otio" => serde_json::to_string_pretty(&export_otio_json(&project)?)?,
             "nle://styles/catalog" => serde_json::to_string_pretty(&project.style_blueprints)?,
+            "nle://templates/catalog" => serde_json::to_string_pretty(&builtin_templates())?,
             _ => return Err(anyhow!("Unknown resource URI: {uri}")),
         };
 
@@ -461,6 +523,11 @@ impl McpServer {
             "edit_apply_caption_template" => self.tool_apply_caption(&branch, &args),
             "edit_upsert_graphic_layer" => self.tool_upsert_graphic(&branch, &args),
             "edit_apply_style_blueprint" => self.tool_apply_style(&branch, &args),
+            "edit_cut_by_transcript" => self.tool_cut_by_transcript(&branch, &args).await,
+            "edit_beat_sync_sequence" => self.tool_beat_sync_sequence(&branch, &args),
+            "edit_animate_clip" => self.tool_animate_clip(&branch, &args),
+            "edit_set_transition" => self.tool_set_transition(&branch, &args),
+            "edit_apply_motion_template" => self.tool_apply_motion_template(&branch, &args),
             "vfx_audio_track_subject_mask" => self.tool_track_mask(&branch, &args).await,
             "vfx_audio_configure_bus_dsp" => self.tool_configure_bus_dsp(&branch, &args),
             "workflow_fork_branch" => self.tool_fork_branch(&args),
@@ -1066,6 +1133,303 @@ impl McpServer {
         ))
     }
 
+    async fn tool_cut_by_transcript(&self, branch: &str, args: &Value) -> Result<Value> {
+        let clip_id = args["clip_id"].as_str().ok_or_else(|| anyhow!("Missing clip_id"))?;
+        let min_silence_s = args.get("min_silence_s").and_then(|v| v.as_f64()).unwrap_or(0.35);
+        let breath_margin_s = args.get("breath_margin_s").and_then(|v| v.as_f64()).unwrap_or(0.10);
+        let remove_fillers = args.get("remove_fillers").and_then(|v| v.as_bool()).unwrap_or(true);
+        let auto_captions = args.get("auto_captions").and_then(|v| v.as_bool()).unwrap_or(true);
+
+        let (source_path, asset_id, clip_template) = {
+            let store = self.store.lock().unwrap();
+            let proj = store.get_project(branch)?;
+            let clip = proj.find_clip(clip_id).ok_or_else(|| anyhow!("Clip not found"))?.clone();
+            let asset = proj
+                .media_assets
+                .get(&clip.media_asset_id)
+                .ok_or_else(|| anyhow!("Media asset not found"))?;
+            (asset.source_path.clone(), asset.id.clone(), clip)
+        };
+
+        let path_py = serde_json::to_string(&source_path)?;
+        let py_code = format!(
+            "import json; from tasks.transcribe import transcribe_media; print(json.dumps(transcribe_media({path_py})))"
+        );
+        let out = tokio::process::Command::new("uv")
+            .args(["run", "python", "-c", &py_code])
+            .current_dir("/Users/eric/lumencut/sidecar/neural")
+            .output()
+            .await?;
+        if !out.status.success() {
+            return Err(anyhow!("Transcription failed: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+        let tr_val: Value = serde_json::from_slice(&out.stdout)?;
+        let words: Vec<AlignedWord> = serde_json::from_value(tr_val["words"].clone()).unwrap_or_default();
+        if words.is_empty() {
+            return Ok(tool_ok(
+                "No speech segments detected to trim; clip preserved unchanged.".to_string(),
+                json!({ "words": 0, "segments_created": 1 }),
+                None,
+            ));
+        }
+
+        let kept_words: Vec<&AlignedWord> = words
+            .iter()
+            .filter(|w| !(remove_fillers && w.is_filler))
+            .collect();
+        let mut ranges: Vec<(f64, f64, Vec<String>)> = Vec::new();
+        for w in kept_words {
+            let ws = (w.start_s - breath_margin_s).max(0.0);
+            let we = w.end_s + breath_margin_s;
+            if let Some(last) = ranges.last_mut() {
+                if ws - last.1 <= min_silence_s {
+                    last.1 = last.1.max(we);
+                    last.2.push(w.word.clone());
+                    continue;
+                }
+            }
+            ranges.push((ws, we, vec![w.word.clone()]));
+        }
+
+        let seg_count = ranges.len();
+        let mut store = self.store.lock().unwrap();
+        let handle = store.mutate_branch(branch, format!("Transcript cut ({seg_count} segments)"), |proj| {
+            proj.semantic_index.transcripts.insert(asset_id.clone(), words.clone());
+            let fps = proj.fps.max(24.0);
+            let safe_zone = proj.safe_zone;
+            if let Some(track) = proj.timeline.tracks.iter_mut().find(|t| t.kind == TrackKind::Video) {
+                track.items.retain(|it| !matches!(it, TimelineItem::Clip(c) if c.id == clip_id));
+                let mut cursor_s = 0.0_f64;
+                for (idx, (s, e, seg_words)) in ranges.iter().enumerate() {
+                    let dur = (e - s).max(0.2);
+                    let mut seg = clip_template.clone();
+                    seg.id = Uuid::new_v4().to_string();
+                    seg.name = format!("{} [cut {}]", clip_template.name, idx + 1);
+                    seg.source_range = TimeRange::from_seconds(*s, dur, fps);
+                    seg.timeline_start = RationalTime::from_seconds(cursor_s, fps);
+                    if auto_captions && !seg_words.is_empty() {
+                        let caption_text = seg_words.iter().take(4).cloned().collect::<Vec<_>>().join(" ");
+                        if let Some(cap) = instantiate_motion_template(
+                            "kinetic-karaoke-captions",
+                            &caption_text,
+                            cursor_s,
+                            dur,
+                            Some("#F59E0B"),
+                            safe_zone,
+                        ) {
+                            seg.vfx_dag.graphic_layers.push(cap);
+                        }
+                    }
+                    cursor_s += dur;
+                    track.items.push(TimelineItem::Clip(seg));
+                }
+            }
+            Ok(())
+        })?;
+
+        Ok(tool_ok(
+            format!("Transcript-cut clip into {seg_count} tight segments (breath_margin={breath_margin_s}s, auto_captions={auto_captions}) on {}", handle.handle),
+            json!({ "state_handle": handle.handle, "segments_created": seg_count, "backend": tr_val["backend"] }),
+            None,
+        ))
+    }
+
+    fn tool_beat_sync_sequence(&self, branch: &str, args: &Value) -> Result<Value> {
+        let music_path_str = args["music_path"].as_str().ok_or_else(|| anyhow!("Missing music_path"))?;
+        let beats_per_cut = args.get("beats_per_cut").and_then(|v| v.as_u64()).unwrap_or(2).max(1) as usize;
+        let add_zooms = args.get("add_zoom_punches").and_then(|v| v.as_bool()).unwrap_or(true);
+        let tr_kind = parse_transition_kind(args.get("transition_kind").and_then(|v| v.as_str()).unwrap_or("film_burn"));
+
+        let wav_path = self.work_dir.join(format!("beat_{}.wav", &Uuid::new_v4().to_string()[..8]));
+        extract_audio_wav(Path::new(music_path_str), &wav_path)?;
+        let (samples, sr, ch) = read_wav_f32(&wav_path)?;
+        let grid = detect_beat_grid(&samples, sr, ch);
+        let _ = std::fs::remove_file(&wav_path);
+
+        let music_asset = probe_media(Path::new(music_path_str), false)?;
+        let beat_step_s = (60.0 / grid.bpm.max(60.0)) * beats_per_cut as f64;
+        let mut cut_points: Vec<f64> = grid.beats_s.iter().step_by(beats_per_cut).copied().collect();
+        if cut_points.len() < 2 {
+            cut_points = (0..8).map(|i| i as f64 * beat_step_s).collect();
+        }
+        if cut_points[0] > 0.05 {
+            cut_points.insert(0, 0.0);
+        }
+
+        let requested_ids: Vec<String> = args
+            .get("clip_ids")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+
+        let mut cuts_placed = 0usize;
+        let mut store = self.store.lock().unwrap();
+        let handle = store.mutate_branch(branch, format!("Beat-sync montage ({:.1} BPM)", grid.bpm), |proj| {
+            let fps = proj.fps.max(24.0);
+            proj.media_assets.insert(music_asset.id.clone(), music_asset.clone());
+            proj.semantic_index.beat_grids.insert(music_asset.id.clone(), grid.clone());
+
+            let pool: Vec<Clip> = proj
+                .timeline
+                .tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Video)
+                .flat_map(|t| t.items.iter())
+                .filter_map(|it| match it {
+                    TimelineItem::Clip(c) if requested_ids.is_empty() || requested_ids.contains(&c.id) => Some(c.clone()),
+                    _ => None,
+                })
+                .collect();
+            if pool.is_empty() {
+                return Err(anyhow!("No video clips available to beat-sync"));
+            }
+
+            if let Some(v1) = proj.timeline.tracks.iter_mut().find(|t| t.kind == TrackKind::Video) {
+                v1.items.clear();
+                let mut cursor_s = 0.0_f64;
+                for (i, win) in cut_points.windows(2).enumerate() {
+                    let dur = (win[1] - win[0]).clamp(0.3, 4.0);
+                    let src_clip = &pool[i % pool.len()];
+                    let src_max = src_clip.source_range.duration.to_seconds().max(dur);
+                    let src_in = ((i as f64 * 0.4) % (src_max - dur + 0.01).max(0.01)).max(0.0);
+                    let mut placed = src_clip.clone();
+                    placed.id = Uuid::new_v4().to_string();
+                    placed.name = format!("{} [beat {}]", src_clip.name, i + 1);
+                    placed.source_range = TimeRange::from_seconds(src_in, dur, fps);
+                    placed.timeline_start = RationalTime::from_seconds(cursor_s, fps);
+                    if i > 0 {
+                        placed.transition_in = Some(ClipTransition {
+                            kind: tr_kind,
+                            duration_s: (dur * 0.35).min(0.35),
+                        });
+                    }
+                    if add_zooms && i % 2 == 1 {
+                        placed.animated_transform = AnimatedTransform::spring_zoom_punch(1.09, (dur * 0.5).min(0.45));
+                    }
+                    cursor_s += dur;
+                    v1.items.push(TimelineItem::Clip(placed));
+                    cuts_placed += 1;
+                }
+            }
+
+            let total_v = proj.total_duration_s().max(music_asset.duration_s.min(15.0));
+            if let Some(a2) = proj.timeline.tracks.iter_mut().find(|t| t.kind == TrackKind::MusicStem) {
+                a2.items.clear();
+                let mclip = Clip::new(
+                    music_asset.name.clone(),
+                    music_asset.id.clone(),
+                    TimeRange::from_seconds(0.0, total_v.min(music_asset.duration_s.max(1.0)), fps),
+                    RationalTime::from_seconds(0.0, fps),
+                    "bus_music",
+                );
+                a2.items.push(TimelineItem::Clip(mclip));
+            }
+            Ok(())
+        })?;
+
+        Ok(tool_ok(
+            format!("Built beat-synced montage: {cuts_placed} cuts snapped to {:.1} BPM (every {beats_per_cut} beats) with {:?} transitions ({})", grid.bpm, tr_kind, handle.handle),
+            json!({ "state_handle": handle.handle, "bpm": grid.bpm, "cuts_placed": cuts_placed }),
+            None,
+        ))
+    }
+
+    fn tool_animate_clip(&self, branch: &str, args: &Value) -> Result<Value> {
+        let clip_id = args["clip_id"].as_str().ok_or_else(|| anyhow!("Missing clip_id"))?;
+        let preset = args.get("preset").and_then(|v| v.as_str()).unwrap_or("spring_zoom_punch");
+        let peak_scale = args.get("peak_scale").and_then(|v| v.as_f64()).unwrap_or(1.10) as f32;
+        let dur = args.get("duration_s").and_then(|v| v.as_f64()).unwrap_or(0.6);
+
+        let anim = match preset {
+            "slow_push_in" => AnimatedTransform {
+                scale: KeyframeTrack {
+                    keyframes: vec![
+                        Keyframe { time_s: 0.0, value: 1.0, easing: EasingKind::Linear },
+                        Keyframe { time_s: dur.max(1.0), value: peak_scale, easing: EasingKind::EaseInOut },
+                    ],
+                },
+                ..Default::default()
+            },
+            "slide_in_left" => AnimatedTransform {
+                x: KeyframeTrack {
+                    keyframes: vec![
+                        Keyframe { time_s: 0.0, value: -140.0, easing: EasingKind::Linear },
+                        Keyframe { time_s: dur, value: 0.0, easing: EasingKind::Spring { stiffness: 16.0, damping: 4.5 } },
+                    ],
+                },
+                ..Default::default()
+            },
+            "gentle_tilt" => AnimatedTransform {
+                rotation_deg: KeyframeTrack {
+                    keyframes: vec![
+                        Keyframe { time_s: 0.0, value: -2.0, easing: EasingKind::Linear },
+                        Keyframe { time_s: dur.max(1.0), value: 2.0, easing: EasingKind::EaseInOut },
+                    ],
+                },
+                scale: KeyframeTrack {
+                    keyframes: vec![Keyframe { time_s: 0.0, value: 1.06, easing: EasingKind::Hold }],
+                },
+                ..Default::default()
+            },
+            _ => AnimatedTransform::spring_zoom_punch(peak_scale, dur),
+        };
+
+        let mut store = self.store.lock().unwrap();
+        let handle = store.mutate_branch(branch, format!("Animate clip ({preset})"), |proj| {
+            let clip = proj.find_clip_mut(clip_id).ok_or_else(|| anyhow!("Clip not found"))?;
+            clip.animated_transform = anim;
+            Ok(())
+        })?;
+        Ok(tool_ok(
+            format!("Applied '{preset}' keyframe animation to clip {clip_id} ({})", handle.handle),
+            json!({ "state_handle": handle.handle, "preset": preset }),
+            None,
+        ))
+    }
+
+    fn tool_set_transition(&self, branch: &str, args: &Value) -> Result<Value> {
+        let clip_id = args["clip_id"].as_str().ok_or_else(|| anyhow!("Missing clip_id"))?;
+        let kind_str = args["kind"].as_str().unwrap_or("film_burn");
+        let dur = args.get("duration_s").and_then(|v| v.as_f64()).unwrap_or(0.35);
+        let kind = parse_transition_kind(kind_str);
+
+        let mut store = self.store.lock().unwrap();
+        let handle = store.mutate_branch(branch, format!("Set {kind_str} transition"), |proj| {
+            let clip = proj.find_clip_mut(clip_id).ok_or_else(|| anyhow!("Clip not found"))?;
+            clip.transition_in = Some(ClipTransition { kind, duration_s: dur });
+            Ok(())
+        })?;
+        Ok(tool_ok(
+            format!("Set GPU '{kind_str}' transition ({dur:.2}s) on clip {clip_id} ({})", handle.handle),
+            json!({ "state_handle": handle.handle, "kind": kind_str, "duration_s": dur }),
+            None,
+        ))
+    }
+
+    fn tool_apply_motion_template(&self, branch: &str, args: &Value) -> Result<Value> {
+        let clip_id = args["clip_id"].as_str().ok_or_else(|| anyhow!("Missing clip_id"))?;
+        let template_id = args["template_id"].as_str().ok_or_else(|| anyhow!("Missing template_id"))?;
+        let text = args["text"].as_str().ok_or_else(|| anyhow!("Missing text"))?;
+        let accent = args.get("accent_hex").and_then(|v| v.as_str());
+
+        let mut store = self.store.lock().unwrap();
+        let handle = store.mutate_branch(branch, format!("Apply template {template_id}"), |proj| {
+            let safe_zone = proj.safe_zone;
+            let clip = proj.find_clip_mut(clip_id).ok_or_else(|| anyhow!("Clip not found"))?;
+            let start_s = args.get("start_s").and_then(|v| v.as_f64()).unwrap_or_else(|| clip.timeline_start.to_seconds());
+            let dur_s = args.get("duration_s").and_then(|v| v.as_f64()).unwrap_or_else(|| clip.source_range.duration.to_seconds().min(3.5));
+            let layer = instantiate_motion_template(template_id, text, start_s, dur_s, accent, safe_zone)
+                .ok_or_else(|| anyhow!("Unknown motion template '{template_id}'"))?;
+            clip.vfx_dag.graphic_layers.push(layer);
+            Ok(())
+        })?;
+        Ok(tool_ok(
+            format!("Applied Motion Template '{template_id}' with text '{text}' on clip {clip_id} ({})", handle.handle),
+            json!({ "state_handle": handle.handle, "template_id": template_id }),
+            None,
+        ))
+    }
+
     async fn tool_track_mask(&self, branch: &str, args: &Value) -> Result<Value> {
         let clip_id = args["clip_id"].as_str().ok_or_else(|| anyhow!("Missing clip_id"))?;
         let (img, _) = self.resolve_frame_and_clip(branch, args)?;
@@ -1237,6 +1601,16 @@ impl McpServer {
             }),
             None,
         ))
+    }
+}
+
+fn parse_transition_kind(s: &str) -> GpuTransitionKind {
+    match s {
+        "whip_pan" => GpuTransitionKind::WhipPan,
+        "zoom_punch" => GpuTransitionKind::ZoomPunch,
+        "cross_dissolve" => GpuTransitionKind::CrossDissolve,
+        "paper_rip" => GpuTransitionKind::PaperRip,
+        _ => GpuTransitionKind::FilmBurn,
     }
 }
 
