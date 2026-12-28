@@ -142,4 +142,58 @@ mod tests {
             .unwrap();
         assert!(tpl["result"]["content"][0]["text"].as_str().unwrap().contains("viral-hook-pill"));
     }
+
+    #[tokio::test]
+    async fn mcp_exposes_all_38_tools_and_executes_v130_audio_speed_rag_tools() {
+        let mut proj = Project::new("MCP v1.3.0 Audit", 1080, 1920, 30.0);
+        let clip = Clip::new(
+            "TestClip",
+            "asset_1",
+            TimeRange::from_seconds(0.0, 4.0, 30.0),
+            RationalTime::from_seconds(0.0, 30.0),
+            "bus_dialogue",
+        );
+        let cid = clip.id.clone();
+        proj.timeline.tracks[0].items.push(TimelineItem::Clip(clip));
+
+        let work = std::env::temp_dir().join(format!("lumencut_mcp_v130_{}", uuid::Uuid::new_v4()));
+        let srv = McpServer::new(proj, "http://127.0.0.1:47291".to_string(), work.clone()).unwrap();
+
+        let listed = srv
+            .handle_jsonrpc(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+            .await
+            .unwrap();
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 38, "Expected 38 live MCP tools, got {}", tools.len());
+
+        for (idx, (name, args)) in [
+            ("vfx_audio_isolate_voice", json!({ "bus_id": "bus_dialogue", "attenuation_db": 25.0 })),
+            ("vfx_audio_match_dialogue", json!({ "bus_id": "bus_dialogue", "strength": 0.75, "fill_room_tone": true })),
+            ("edit_apply_speed_ramp", json!({ "clip_id": cid, "preset": "hero_bullet_time", "optical_flow": true })),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = srv
+                .handle_jsonrpc(json!({ "jsonrpc": "2.0", "id": idx + 10, "method": "tools/call", "params": { "name": name, "arguments": args } }))
+                .await
+                .unwrap();
+            assert!(r.get("error").is_none(), "Tool {name} failed: {r:?}");
+        }
+
+        let srch = srv
+            .handle_jsonrpc(json!({ "jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": { "name": "rag_search_edit_blueprints", "arguments": { "query": "commercial drama", "top_k": 3 } } }))
+            .await
+            .unwrap();
+        let top_bp_id = srch["result"]["structuredContent"]["hits"][0]["blueprint"]["blueprint_id"]
+            .as_str()
+            .expect("Expected at least 1 blueprint hit")
+            .to_string();
+        let applied = srv
+            .handle_jsonrpc(json!({ "jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": { "name": "edit_apply_rag_blueprint", "arguments": { "blueprint_id": top_bp_id } } }))
+            .await
+            .unwrap();
+        assert!(applied.get("error").is_none(), "edit_apply_rag_blueprint failed: {applied:?}");
+        let _ = std::fs::remove_dir_all(&work);
+    }
 }

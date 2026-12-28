@@ -314,4 +314,68 @@ mod tests {
         assert!(codes.contains(&"SILENT_DAMAGE_MUTED"));
         assert!(codes.contains(&"SAFE_ZONE_COLLISION"));
     }
+
+    #[test]
+    fn metal_gpu_fx_emitter_lens_bokeh_motion_blur_planar_warp_and_temporal_denoise() {
+        let gpu = GpuRenderer::new_headless().expect("Metal GPU adapter required");
+        let mut base = RgbaImage::from_pixel(128, 128, Rgba([80, 75, 70, 255]));
+        for y in 40..88 {
+            for x in 40..88 {
+                base.put_pixel(x, y, Rgba([220, 215, 210, 255]));
+            }
+        }
+        let overlay = RgbaImage::from_pixel(64, 64, Rgba([232, 90, 52, 255]));
+
+        // 1. FX Emitter (BlueTurboFlame) visibly illuminates nozzle pixel
+        let em = lumencut_scene::FxEmitterEffect {
+            id: "em_1".into(),
+            label: "Test Flame".into(),
+            enabled: true,
+            kind: lumencut_scene::FxEmitterKind::BlueTurboFlame,
+            nozzles: vec![lumencut_scene::FxNozzle {
+                start_xy: [0.5, 0.5],
+                end_xy: [0.5, 0.5],
+                dir_xy: [0.0, 1.0],
+                start_scale: 1.0,
+                end_scale: 1.0,
+            }],
+            bursts: vec![lumencut_scene::FxBurst { start_s: 0.0, duration_s: 1.0, intensity: 1.2 }],
+            bounce_intensity: 0.4,
+            suppress_warm_sparks: false,
+            suppress_y_min: 0.4,
+            clip_duration_s: 1.0,
+            track_path: None,
+        };
+        let flamed = gpu.apply_fx_emitter(&base, &em, 0.25, false).unwrap();
+        let px_f = flamed.get_pixel(64, 72);
+        assert!(px_f[2] > px_f[0], "Blue turbo flame must raise blue channel over red: {:?}", px_f);
+
+        // 2. Occlusion-Aware Optical Lens Bokeh keeps foreground zone sharp
+        let bokeh = lumencut_scene::LensBokehEffect {
+            enabled: true,
+            radius_px: 12.0,
+            bokeh_gain: 1.3,
+            use_subject_mask: false,
+            keep_sharp_zones: vec![lumencut_scene::LensBokehZone { cx: 0.5, cy: 0.5, rx: 0.2, ry: 0.2, feather: 0.05 }],
+            min_sharp_y: 1.2,
+        };
+        let defocused = gpu.apply_lens_bokeh(&base, None, &bokeh).unwrap();
+        assert_eq!(defocused.get_pixel(64, 64), base.get_pixel(64, 64));
+
+        // 3. Velocity Motion Blur runs cleanly on Metal
+        let mb = gpu.apply_motion_blur(&base, 0.75, [1.0, 0.0], 0.5).unwrap();
+        assert_eq!(mb.dimensions(), (128, 128));
+
+        // 4. Planar 3x3 Homography Warp maps overlay cleanly into center quad [0.25..0.75]^2
+        let inv_h = [2.0, 0.0, -0.5, 0.0, 2.0, -0.5, 0.0, 0.0, 1.0];
+        let warped = gpu.apply_planar_warp(&base, &overlay, inv_h, 1.0, 0.01).unwrap();
+        let center_w = warped.get_pixel(64, 64);
+        assert!(center_w[0] > 200 && center_w[2] < 90, "Overlay coral color should land in quad center: {:?}", center_w);
+
+        // 5. Pre-ACES Temporal Bilateral Denoise reduces single-pixel noise without losing dimensions
+        let mut noisy = base.clone();
+        noisy.put_pixel(10, 10, Rgba([105, 100, 95, 255]));
+        let denoised = gpu.apply_temporal_denoise(&noisy, &base, 0.7).unwrap();
+        assert!(denoised.get_pixel(10, 10)[0] < 105);
+    }
 }

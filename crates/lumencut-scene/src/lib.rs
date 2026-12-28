@@ -90,4 +90,32 @@ mod tests {
         assert_eq!(roundtripped.color_dag.nodes[0].cdl_slope, [1.08, 1.0, 0.94]);
         assert_eq!(roundtripped.vfx_dag.relight_lights.len(), 1);
     }
+
+    #[test]
+    fn speed_ramp_and_handheld_drift_math_are_monotonic_and_bounded() {
+        let remap = TimeRemapTrack::from_preset("montage_drop_dip", 4.0, true);
+        let v0 = remap.velocity_at(0.0);
+        let v_dip = remap.velocity_at(1.12);
+        assert!(v0 > 2.0 && v_dip < 0.6, "Expected fast entry then slow dip: {v0} -> {v_dip}");
+        let t1 = remap.source_time_at(1.0);
+        let t2 = remap.source_time_at(2.5);
+        assert!(t2 > t1 && t1 > 0.0, "Source time must increase monotonically: {t1} -> {t2}");
+
+        let hh = AnimatedTransform::handheld_drift(1.05, 1.0, 4.0);
+        let s = hh.sample(1.5, &Transform2D::default());
+        assert!(s.scale_x >= 1.045, "Overscan scale must prevent black edges: {}", s.scale_x);
+        assert!(s.x.abs() <= 12.0 && s.y.abs() <= 10.0);
+    }
+
+    #[test]
+    fn viral_rag_sqlite_seeding_upsert_and_cosine_ranking_work() {
+        let tmp = std::env::temp_dir().join(format!("lumencut_rag_test_{}.db", uuid::Uuid::new_v4()));
+        let hits = search_blueprints(&tmp, "automotive bmw phonk speed ramp", Some(5), Some(131.0), 3).unwrap();
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].blueprint.blueprint_id, "bp_automotive_phonk_131");
+
+        let hits2 = search_blueprints(&tmp, "moody netflix commercial fintech dialogue", Some(4), Some(85.0), 3).unwrap();
+        assert_eq!(hits2[0].blueprint.blueprint_id, "bp_netflix_story_ad_60");
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
