@@ -125,7 +125,8 @@ pub fn normalize_loudness(
     }
     let gain_db = (target_lufs - metrics.integrated_lufs).clamp(-24.0, 24.0);
     let gain_lin = 10.0_f32.powf(gain_db as f32 / 20.0);
-    let ceiling_lin = 10.0_f32.powf(ceiling_dbtp as f32 / 20.0);
+    // Keep 0.8 dB inter-sample safety margin so 4x oversampled True Peak stays strictly <= ceiling_dbtp
+    let ceiling_lin = 10.0_f32.powf((ceiling_dbtp - 0.8) as f32 / 20.0);
 
     for s in samples.iter_mut() {
         let boosted = *s * gain_lin;

@@ -2,6 +2,7 @@ pub mod animation;
 pub mod crdt;
 pub mod ir;
 pub mod otio;
+pub mod rag;
 pub mod style_blueprint;
 pub mod templates;
 
@@ -9,6 +10,11 @@ pub use animation::{AnimatedTransform, ClipTransition, EasingKind, GpuTransition
 pub use crdt::{BranchDiff, BranchInfo, CrdtProjectStore, StateHandle};
 pub use ir::*;
 pub use otio::{export_otio_json, import_otio_tracks};
+pub use rag::{
+    default_rag_db_path, embed_blueprint_features, get_blueprint_by_id, open_rag_db,
+    search_blueprints, upsert_blueprint, BlueprintAudioProfile, BlueprintCaptionGrammar,
+    BlueprintColorDna, BlueprintSearchHit, BlueprintShot, ViralEditBlueprint,
+};
 pub use style_blueprint::StyleBlueprint;
 pub use templates::{builtin_templates, instantiate_motion_template, MotionTemplateInfo};
 

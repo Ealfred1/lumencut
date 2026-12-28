@@ -3,18 +3,22 @@ use crate::widgets::{widget_html, AB_GRADE_COMPARE_URI, MASK_CLICK_PICKER_URI, Q
 use anyhow::{anyhow, Result};
 use base64::Engine;
 use image::{Rgba, RgbaImage};
-use lumencut_audio::{analyze_audio_metrics, detect_beat_grid, read_wav_f32};
+use lumencut_audio::{
+    analyze_audio_metrics, default_sfx_db_path, detect_beat_grid, read_wav_f32,
+    resolve_or_synthesize_sfx,
+};
 use lumencut_engine::{
-    extract_audio_wav, extract_frame_rgba, generate_image_person_mask, generate_video_person_mask,
-    probe_media, render_timeline_to_mp4, run_qc_gate, GpuRenderer, RenderViewMode,
-    TimelineExportOptions,
+    analyze_and_stabilize_clip, extract_audio_wav, extract_frame_rgba, generate_image_person_mask,
+    generate_video_person_mask, probe_media, render_timeline_to_mp4, run_qc_gate, GpuRenderer,
+    RenderViewMode, TimelineExportOptions,
 };
 use lumencut_scene::{
-    builtin_templates, export_otio_json, instantiate_motion_template, AlignedWord,
-    AnimatedTransform, Clip, ClipTransition, ColorNode, CrdtProjectStore, EasingKind,
-    FxBurst, FxEmitterEffect, FxEmitterKind, FxNozzle, GpuTransitionKind, GraphicLayer,
-    GraphicLayerKind, Keyframe, KeyframeTrack, LensBokehEffect, LensBokehZone, Project,
-    RationalTime, ShaderEffect, ShaderEffectKind, StyleBlueprint, TimeRange,
+    builtin_templates, default_rag_db_path, export_otio_json, get_blueprint_by_id,
+    instantiate_motion_template, search_blueprints, AlignedWord, AnimatedTransform, Clip,
+    ClipTransition, ColorNode, CrdtProjectStore, EasingKind, FxBurst, FxEmitterEffect,
+    FxEmitterKind, FxNozzle, GpuTransitionKind, GraphicLayer, GraphicLayerKind, Keyframe,
+    KeyframeTrack, LensBokehEffect, LensBokehZone, PlanarOverlay, Project, RationalTime,
+    ShaderEffect, ShaderEffectKind, StyleBlueprint, TimeRange, TimeRemapPoint, TimeRemapTrack,
     TimelineItem, TrackKind, VirtualLight, VirtualLightKind,
 };
 use serde_json::{json, Value};
@@ -423,6 +427,136 @@ impl McpServer {
                             }
                         }
                     }
+                }), None),
+                tool_def("vfx_track_points", "Track 2D query points across all frames (CoTracker3 / optical-flow tracker) -> cached .track.json and optional fx_emitter binding.", json!({
+                    "type": "object",
+                    "required": ["clip_id", "query_points"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "clip_id": { "type": "string" },
+                        "query_points": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
+                        "mode": { "type": "string", "enum": ["online", "offline"] },
+                        "bind_fx_emitter": { "type": "boolean" }
+                    }
+                }), None),
+                tool_def("vfx_track_planar_surface", "Track a 4-corner planar quad with RANSAC 3x3 homography -> cached .planar.json and attach GPU planar_warp.wgsl screen/billboard replacement.", json!({
+                    "type": "object",
+                    "required": ["clip_id", "quad_corners", "replacement_media_path"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "clip_id": { "type": "string" },
+                        "quad_corners": { "type": "array", "items": { "type": "array", "items": { "type": "number" } } },
+                        "replacement_media_path": { "type": "string" },
+                        "feather": { "type": "number" },
+                        "opacity": { "type": "number" }
+                    }
+                }), None),
+                tool_def("vfx_solve_3d_camera", "Solve 6-DoF camera trajectory for a clip -> emits .cam3d.json and a ready-to-run Blender bpy camera import script (.py).", json!({
+                    "type": "object",
+                    "required": ["clip_id"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "clip_id": { "type": "string" },
+                        "focal_guess_mm": { "type": "number" }
+                    }
+                }), None),
+                tool_def("edit_apply_speed_ramp", "Apply Bezier velocity speed ramps (0.15x-8.0x) with presets (montage_drop_dip, hero_bullet_time, flash_in_out, smooth_whip_accel) + automatic GPU motion_blur.wgsl when speed > 1.5x.", json!({
+                    "type": "object",
+                    "required": ["clip_id"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "clip_id": { "type": "string" },
+                        "preset": { "type": "string", "enum": ["montage_drop_dip", "hero_bullet_time", "flash_in_out", "smooth_whip_accel"] },
+                        "keyframes": { "type": "array", "items": { "type": "object" } },
+                        "optical_flow": { "type": "boolean" },
+                        "motion_blur_strength": { "type": "number" }
+                    }
+                }), None),
+                tool_def("vfx_audio_isolate_voice", "Enable native Rust full-band 48 kHz Voice Isolation (Fairlight/DeepFilterNet parity) with configurable noise attenuation, pause gate, and dry/wet mix.", json!({
+                    "type": "object",
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "bus_id": { "type": "string" },
+                        "attenuation_db": { "type": "number" },
+                        "pause_gate_db": { "type": "number" },
+                        "dry_wet_mix": { "type": "number" }
+                    }
+                }), None),
+                tool_def("vfx_audio_match_dialogue", "Enable 32-band LTAS Dialogue Matching EQ + silent-frame room-tone continuity fill across multi-location/AI dialogue clips.", json!({
+                    "type": "object",
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "bus_id": { "type": "string" },
+                        "reference_clip_id": { "type": "string" },
+                        "strength": { "type": "number" },
+                        "fill_room_tone": { "type": "boolean" }
+                    }
+                }), None),
+                tool_def("edit_insert_sfx_cue", "Resolve a tagged SFX from ~/.lumencut/sfx/index.sqlite OR synthesize a native Rust procedural DSP SFX (whoosh, riser, sub_drop, impact, camera_shutter, ui_pop, film_burn) peak-aligned onto target_time_s.", json!({
+                    "type": "object",
+                    "required": ["cue_kind", "target_time_s"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "cue_kind": { "type": "string" },
+                        "target_time_s": { "type": "number" },
+                        "duration_s": { "type": "number" },
+                        "gain_db": { "type": "number" }
+                    }
+                }), None),
+                tool_def("edit_stabilize_clip", "Stabilize shaky handheld footage via Gaussian camera-path smoothing with adaptive overscan crop (<= max_crop_pct) and optional pre-ACES temporal_denoise.wgsl.", json!({
+                    "type": "object",
+                    "required": ["clip_id"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "clip_id": { "type": "string" },
+                        "smoothness": { "type": "number" },
+                        "max_crop_pct": { "type": "number" },
+                        "temporal_denoise_strength": { "type": "number" }
+                    }
+                }), None),
+                tool_def("rag_ingest_reference_batch", "Harvest URLs, files, or a directory of viral Reels/TikToks/Shorts via tools/reel_harvester/harvester.py -> extract .edit_blueprint.json DNA into ~/.lumencut/rag/blueprints.db and purge raw downloads.", json!({
+                    "type": "object",
+                    "required": ["sources"],
+                    "properties": {
+                        "sources": { "type": "array", "items": { "type": "string" } },
+                        "niche_tag": { "type": "string" }
+                    }
+                }), None),
+                tool_def("rag_search_edit_blueprints", "Search ~/.lumencut/rag/blueprints.db using hybrid 64-dim cosine similarity + BPM/clip-count filters to retrieve ranked .edit_blueprint.json pacing & color recipes.", json!({
+                    "type": "object",
+                    "required": ["query"],
+                    "properties": {
+                        "query": { "type": "string" },
+                        "clip_count": { "type": "integer" },
+                        "target_bpm": { "type": "number" },
+                        "top_k": { "type": "integer" }
+                    }
+                }), None),
+                tool_def("edit_apply_rag_blueprint", "Apply a retrieved Viral Edit Brain blueprint_id onto clips in a branch: auto-applies pacing cuts, speed ramps, handheld/spring camera motion, GPU transitions, color DNA, and peak-aligned SFX cues.", json!({
+                    "type": "object",
+                    "required": ["blueprint_id"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "blueprint_id": { "type": "string" },
+                        "clip_ids": { "type": "array", "items": { "type": "string" } },
+                        "audio_clip_id": { "type": "string" }
+                    }
+                }), None),
+                tool_def("vfx_insert_generative_object", "Tier-3 Hybrid Colab Object Insertion (Wan2.1-VACE / Wan2.2 VACE Lightning / DBL-Insert / OmniInsert / VideoAnydoor): trims interaction slice [in_s, out_s], invokes Colab GPU worker (or local preview fallback), boundary-matches exposure/grain, and splices onto branch.", json!({
+                    "type": "object",
+                    "required": ["clip_id", "in_s", "out_s", "reference_image", "prompt"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "clip_id": { "type": "string" },
+                        "in_s": { "type": "number" },
+                        "out_s": { "type": "number" },
+                        "reference_image": { "type": "string" },
+                        "mask_spec": { "type": "object" },
+                        "prompt": { "type": "string" },
+                        "adapter": { "type": "string", "enum": ["wan21_vace", "wan22_vace_lightning", "dbl_insert", "omni_insert", "video_anydoor"] },
+                        "model_tier": { "type": "string", "enum": ["1.3b_t4_fast", "14b_a100_hero", "dbl_layered_rgba"] },
+                        "worker_endpoint": { "type": "string" }
+                    }
                 }), None)
             ]
         })
@@ -586,6 +720,18 @@ impl McpServer {
             "color_light_add_vfx_shader" => self.tool_add_vfx(&branch, &args),
             "color_light_add_fx_emitter" => self.tool_add_fx_emitter(&branch, &args),
             "color_light_add_lens_bokeh" => self.tool_add_lens_bokeh(&branch, &args),
+            "vfx_track_points" => self.tool_track_points(&branch, &args),
+            "vfx_track_planar_surface" => self.tool_track_planar_surface(&branch, &args),
+            "vfx_solve_3d_camera" => self.tool_solve_3d_camera(&branch, &args),
+            "edit_apply_speed_ramp" => self.tool_apply_speed_ramp(&branch, &args),
+            "vfx_audio_isolate_voice" => self.tool_isolate_voice(&branch, &args),
+            "vfx_audio_match_dialogue" => self.tool_match_dialogue(&branch, &args),
+            "edit_insert_sfx_cue" => self.tool_insert_sfx_cue(&branch, &args),
+            "edit_stabilize_clip" => self.tool_stabilize_clip(&branch, &args),
+            "rag_ingest_reference_batch" => self.tool_rag_ingest(&args),
+            "rag_search_edit_blueprints" => self.tool_rag_search(&args),
+            "edit_apply_rag_blueprint" => self.tool_apply_rag_blueprint(&branch, &args),
+            "vfx_insert_generative_object" => self.tool_insert_generative_object(&branch, &args),
             "edit_apply_caption_template" => self.tool_apply_caption(&branch, &args),
             "edit_upsert_graphic_layer" => self.tool_upsert_graphic(&branch, &args),
             "edit_apply_style_blueprint" => self.tool_apply_style(&branch, &args),
@@ -1580,6 +1726,7 @@ impl McpServer {
                 suppress_warm_sparks,
                 suppress_y_min,
                 clip_duration_s: clip_dur,
+                track_path: args.get("track_path").and_then(|v| v.as_str()).map(String::from),
             });
             Ok(())
         })?;
@@ -1626,6 +1773,489 @@ impl McpServer {
         Ok(tool_ok(
             format!("Attached 48-tap Occlusion-Aware Optical Lens Bokeh (radius={radius_px:.1}px, {zcount} sharp zones) on clip {clip_id} ({})", handle.handle),
             json!({ "state_handle": handle.handle, "radius_px": radius_px, "zones": zcount }),
+            None,
+        ))
+    }
+
+    fn resolve_clip_source_path(&self, branch: &str, clip_id: &str) -> Result<PathBuf> {
+        let store = self.store.lock().unwrap();
+        let proj = store.get_project(branch)?;
+        let clip = proj.find_clip(clip_id).ok_or_else(|| anyhow!("Clip '{clip_id}' not found"))?;
+        let asset = proj
+            .media_assets
+            .get(&clip.media_asset_id)
+            .ok_or_else(|| anyhow!("Media asset for clip '{clip_id}' not found"))?;
+        let p = PathBuf::from(&asset.source_path);
+        if !p.exists() {
+            return Err(anyhow!("Source video not found: {}", p.display()));
+        }
+        Ok(p)
+    }
+
+    fn repo_root_dir() -> PathBuf {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        if cwd.join("sidecar/neural/tasks/tracking.py").exists() {
+            return cwd;
+        }
+        PathBuf::from("/Users/eric/lumencut")
+    }
+
+    fn tool_track_points(&self, branch: &str, args: &Value) -> Result<Value> {
+        let clip_id = args["clip_id"].as_str().ok_or_else(|| anyhow!("Missing clip_id"))?;
+        let src_vid = self.resolve_clip_source_path(branch, clip_id)?;
+        let qpts = args.get("query_points").cloned().unwrap_or_else(|| json!([[0.5, 0.5]]));
+        let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("online");
+        let bind_fx = args.get("bind_fx_emitter").and_then(|v| v.as_bool()).unwrap_or(true);
+        let out_json = self.work_dir.join(format!("track_{}.track.json", &clip_id[..clip_id.len().min(8)]));
+        let py_dir = Self::repo_root_dir().join("sidecar/neural/tasks");
+
+        let py_code = format!(
+            "import sys, json; sys.path.insert(0, {}); from tracking import track_points_2d; res = track_points_2d({}, {}, {}, {}, {}); print(json.dumps(res))",
+            serde_json::to_string(&py_dir.to_string_lossy().to_string())?,
+            serde_json::to_string(&src_vid.to_string_lossy().to_string())?,
+            serde_json::to_string(clip_id)?,
+            serde_json::to_string(&qpts)?,
+            serde_json::to_string(&out_json.to_string_lossy().to_string())?,
+            serde_json::to_string(mode)?,
+        );
+        let out = std::process::Command::new("python3").args(["-c", &py_code]).output()?;
+        if !out.status.success() {
+            return Err(anyhow!("tracking.py failed: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+        let parsed: Value = serde_json::from_slice(&out.stdout)?;
+        let track_path_str = out_json.to_string_lossy().to_string();
+
+        if bind_fx {
+            let mut store = self.store.lock().unwrap();
+            let _ = store.mutate_branch(branch, "Bind point track to FX emitters", |proj| {
+                if let Some(c) = proj.find_clip_mut(clip_id) {
+                    for em in &mut c.vfx_dag.fx_emitters {
+                        em.track_path = Some(track_path_str.clone());
+                    }
+                }
+                Ok(())
+            });
+        }
+        Ok(tool_ok(
+            format!("Tracked {} points across {} frames -> {}", qpts.as_array().map(|a| a.len()).unwrap_or(0), parsed["frame_count"], track_path_str),
+            json!({ "track_path": track_path_str, "track_id": parsed["track_id"], "frame_count": parsed["frame_count"], "backend": parsed["backend"] }),
+            None,
+        ))
+    }
+
+    fn tool_track_planar_surface(&self, branch: &str, args: &Value) -> Result<Value> {
+        let clip_id = args["clip_id"].as_str().ok_or_else(|| anyhow!("Missing clip_id"))?;
+        let src_vid = self.resolve_clip_source_path(branch, clip_id)?;
+        let quad = args["quad_corners"].clone();
+        let replacement = args["replacement_media_path"].as_str().ok_or_else(|| anyhow!("Missing replacement_media_path"))?.to_string();
+        let feather = args.get("feather").and_then(|v| v.as_f64()).unwrap_or(0.025) as f32;
+        let opacity = args.get("opacity").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+        let out_json = self.work_dir.join(format!("planar_{}.planar.json", &clip_id[..clip_id.len().min(8)]));
+        let py_dir = Self::repo_root_dir().join("sidecar/neural/tasks");
+
+        let py_code = format!(
+            "import sys, json; sys.path.insert(0, {}); from tracking import track_planar_surface; res = track_planar_surface({}, {}, {}, {}); print(json.dumps(res))",
+            serde_json::to_string(&py_dir.to_string_lossy().to_string())?,
+            serde_json::to_string(&src_vid.to_string_lossy().to_string())?,
+            serde_json::to_string(clip_id)?,
+            serde_json::to_string(&quad)?,
+            serde_json::to_string(&out_json.to_string_lossy().to_string())?,
+        );
+        let out = std::process::Command::new("python3").args(["-c", &py_code]).output()?;
+        if !out.status.success() {
+            return Err(anyhow!("planar tracking failed: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+        let parsed: Value = serde_json::from_slice(&out.stdout)?;
+        let track_path_str = out_json.to_string_lossy().to_string();
+
+        let mut store = self.store.lock().unwrap();
+        let handle = store.mutate_branch(branch, "Attach planar surface overlay", |proj| {
+            let clip = proj.find_clip_mut(clip_id).ok_or_else(|| anyhow!("Clip not found"))?;
+            clip.vfx_dag.planar_overlays.push(PlanarOverlay {
+                id: Uuid::new_v4().to_string(),
+                enabled: true,
+                track_path: track_path_str.clone(),
+                replacement_media_path: replacement.clone(),
+                feather,
+                opacity,
+            });
+            Ok(())
+        })?;
+        Ok(tool_ok(
+            format!("Tracked planar surface ({} frames) & attached GPU planar_warp overlay -> {} ({})", parsed["frame_count"], track_path_str, handle.handle),
+            json!({ "state_handle": handle.handle, "planar_path": track_path_str, "frame_count": parsed["frame_count"] }),
+            None,
+        ))
+    }
+
+    fn tool_solve_3d_camera(&self, branch: &str, args: &Value) -> Result<Value> {
+        let clip_id = args["clip_id"].as_str().ok_or_else(|| anyhow!("Missing clip_id"))?;
+        let src_vid = self.resolve_clip_source_path(branch, clip_id)?;
+        let focal_mm = args.get("focal_guess_mm").and_then(|v| v.as_f64()).unwrap_or(35.0);
+        let out_json = self.work_dir.join(format!("cam3d_{}.cam3d.json", &clip_id[..clip_id.len().min(8)]));
+        let blender_py = self.work_dir.join(format!("cam3d_{}_blender.py", &clip_id[..clip_id.len().min(8)]));
+        let py_dir = Self::repo_root_dir().join("sidecar/neural/tasks");
+
+        let py_code = format!(
+            "import sys, json; sys.path.insert(0, {}); from tracking import solve_3d_camera; res = solve_3d_camera({}, {}, {:.3}, {}, {}); print(json.dumps(res))",
+            serde_json::to_string(&py_dir.to_string_lossy().to_string())?,
+            serde_json::to_string(&src_vid.to_string_lossy().to_string())?,
+            serde_json::to_string(clip_id)?,
+            focal_mm,
+            serde_json::to_string(&out_json.to_string_lossy().to_string())?,
+            serde_json::to_string(&blender_py.to_string_lossy().to_string())?,
+        );
+        let out = std::process::Command::new("python3").args(["-c", &py_code]).output()?;
+        if !out.status.success() {
+            return Err(anyhow!("3D camera solve failed: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+        let parsed: Value = serde_json::from_slice(&out.stdout)?;
+        Ok(tool_ok(
+            format!("Solved 3D camera ({} frames, {:.1}mm) -> {} + Blender script {}", parsed["frame_count"], focal_mm, out_json.display(), blender_py.display()),
+            json!({ "cam3d_path": out_json.to_string_lossy(), "blender_script_path": blender_py.to_string_lossy(), "frame_count": parsed["frame_count"] }),
+            None,
+        ))
+    }
+
+    fn tool_apply_speed_ramp(&self, branch: &str, args: &Value) -> Result<Value> {
+        let clip_id = args["clip_id"].as_str().ok_or_else(|| anyhow!("Missing clip_id"))?;
+        let preset = args.get("preset").and_then(|v| v.as_str()).unwrap_or("montage_drop_dip");
+        let optical_flow = args.get("optical_flow").and_then(|v| v.as_bool()).unwrap_or(true);
+        let mb_strength = args.get("motion_blur_strength").and_then(|v| v.as_f64()).unwrap_or(0.65) as f32;
+
+        let mut store = self.store.lock().unwrap();
+        let handle = store.mutate_branch(branch, format!("Apply speed ramp {preset}"), |proj| {
+            let clip = proj.find_clip_mut(clip_id).ok_or_else(|| anyhow!("Clip not found"))?;
+            let dur = clip.source_range.duration.to_seconds().max(0.5);
+            let mut remap = if let Some(kfs) = args.get("keyframes").and_then(|v| v.as_array()) {
+                let pts: Vec<TimeRemapPoint> = kfs
+                    .iter()
+                    .map(|k| TimeRemapPoint {
+                        time_s: k.get("time_s").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                        speed: k.get("speed").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                    })
+                    .collect();
+                TimeRemapTrack {
+                    enabled: true,
+                    optical_flow,
+                    motion_blur_strength: mb_strength,
+                    preset: "custom".to_string(),
+                    points: pts,
+                }
+            } else {
+                TimeRemapTrack::from_preset(preset, dur, optical_flow)
+            };
+            remap.motion_blur_strength = mb_strength;
+            clip.time_remap = Some(remap);
+            Ok(())
+        })?;
+        Ok(tool_ok(
+            format!("Applied '{preset}' speed ramp (optical_flow={optical_flow}, motion_blur={mb_strength:.2}) on clip {clip_id} ({})", handle.handle),
+            json!({ "state_handle": handle.handle, "preset": preset, "optical_flow": optical_flow }),
+            None,
+        ))
+    }
+
+    fn tool_isolate_voice(&self, branch: &str, args: &Value) -> Result<Value> {
+        let bus_id = args.get("bus_id").and_then(|v| v.as_str()).unwrap_or("bus_dialogue");
+        let att_db = args.get("attenuation_db").and_then(|v| v.as_f64()).unwrap_or(25.0) as f32;
+        let gate_db = args.get("pause_gate_db").and_then(|v| v.as_f64()).unwrap_or(20.0) as f32;
+        let mix = args.get("dry_wet_mix").and_then(|v| v.as_f64()).unwrap_or(0.92) as f32;
+
+        let mut store = self.store.lock().unwrap();
+        let handle = store.mutate_branch(branch, format!("Enable voice isolation on {bus_id}"), |proj| {
+            let bus = proj.audio_buses.get_mut(bus_id).ok_or_else(|| anyhow!("Bus '{bus_id}' not found"))?;
+            bus.voice_iso_enabled = true;
+            bus.voice_iso_attenuation_db = att_db;
+            bus.voice_iso_pause_gate_db = gate_db;
+            bus.voice_iso_dry_wet = mix;
+            Ok(())
+        })?;
+        Ok(tool_ok(
+            format!("Enabled native Rust 48 kHz Voice Isolation on '{bus_id}' (att={att_db:.1}dB, pause_gate={gate_db:.1}dB, mix={mix:.2}) ({})", handle.handle),
+            json!({ "state_handle": handle.handle, "bus_id": bus_id, "attenuation_db": att_db }),
+            None,
+        ))
+    }
+
+    fn tool_match_dialogue(&self, branch: &str, args: &Value) -> Result<Value> {
+        let bus_id = args.get("bus_id").and_then(|v| v.as_str()).unwrap_or("bus_dialogue");
+        let ref_clip = args.get("reference_clip_id").and_then(|v| v.as_str()).map(String::from);
+        let strength = args.get("strength").and_then(|v| v.as_f64()).unwrap_or(0.75) as f32;
+        let room_tone = args.get("fill_room_tone").and_then(|v| v.as_bool()).unwrap_or(true);
+
+        let mut store = self.store.lock().unwrap();
+        let handle = store.mutate_branch(branch, format!("Enable 32-band dialogue match on {bus_id}"), |proj| {
+            let bus = proj.audio_buses.get_mut(bus_id).ok_or_else(|| anyhow!("Bus '{bus_id}' not found"))?;
+            bus.dialogue_match_ref_clip_id = ref_clip.clone();
+            bus.dialogue_match_strength = strength;
+            bus.dialogue_match_room_tone = room_tone;
+            Ok(())
+        })?;
+        Ok(tool_ok(
+            format!("Enabled 32-band LTAS Dialogue Match + room-tone continuity on '{bus_id}' (strength={strength:.2}, room_tone={room_tone}) ({})", handle.handle),
+            json!({ "state_handle": handle.handle, "bus_id": bus_id, "strength": strength, "fill_room_tone": room_tone }),
+            None,
+        ))
+    }
+
+    fn tool_insert_sfx_cue(&self, branch: &str, args: &Value) -> Result<Value> {
+        let cue_kind = args["cue_kind"].as_str().ok_or_else(|| anyhow!("Missing cue_kind"))?;
+        let target_time_s = args["target_time_s"].as_f64().ok_or_else(|| anyhow!("Missing target_time_s"))?;
+        let dur_s = args.get("duration_s").and_then(|v| v.as_f64()).unwrap_or(0.65);
+        let gain_db = args.get("gain_db").and_then(|v| v.as_f64()).unwrap_or(-4.0) as f32;
+
+        let db_path = default_sfx_db_path();
+        let sfx_out = self.work_dir.join("sfx_cache");
+        let entry = resolve_or_synthesize_sfx(&db_path, cue_kind, dur_s, &sfx_out)?;
+        // Peak-frame alignment: place clip start so its peak transient lands EXACTLY on target_time_s!
+        let aligned_start_s = (target_time_s - entry.peak_offset_s).max(0.0);
+        let asset = probe_media(Path::new(&entry.file_path), false)?;
+        let asset_id = asset.id.clone();
+
+        let mut store = self.store.lock().unwrap();
+        let handle = store.mutate_branch(branch, format!("Insert SFX {cue_kind} @ {target_time_s:.2}s"), |proj| {
+            let fps = proj.fps.max(24.0);
+            proj.media_assets.insert(asset_id.clone(), asset.clone());
+            if let Some(track) = proj.timeline.tracks.iter_mut().find(|t| t.kind == TrackKind::MusicStem || t.kind == TrackKind::Audio) {
+                let mut clip = Clip::new(
+                    format!("SFX: {}", entry.name),
+                    asset_id.clone(),
+                    TimeRange::from_seconds(0.0, entry.duration_s, fps),
+                    RationalTime::from_seconds(aligned_start_s, fps),
+                    "bus_music",
+                );
+                clip.audio_gain_db = gain_db;
+                track.items.push(TimelineItem::Clip(clip));
+            }
+            Ok(())
+        })?;
+        Ok(tool_ok(
+            format!("Inserted peak-aligned SFX '{}' (procedural={}) @ {:.3}s (peak={:.3}s -> target={:.3}s) ({})", entry.name, entry.is_procedural, aligned_start_s, entry.peak_offset_s, target_time_s, handle.handle),
+            json!({ "state_handle": handle.handle, "sfx": entry, "aligned_start_s": aligned_start_s }),
+            None,
+        ))
+    }
+
+    fn tool_stabilize_clip(&self, branch: &str, args: &Value) -> Result<Value> {
+        let clip_id = args["clip_id"].as_str().ok_or_else(|| anyhow!("Missing clip_id"))?;
+        let smoothness = args.get("smoothness").and_then(|v| v.as_f64()).unwrap_or(0.70) as f32;
+        let max_crop = args.get("max_crop_pct").and_then(|v| v.as_f64()).unwrap_or(0.12) as f32;
+        let td_strength = args.get("temporal_denoise_strength").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+
+        let (src_vid, in_s, dur_s, w, h) = {
+            let store = self.store.lock().unwrap();
+            let proj = store.get_project(branch)?;
+            let clip = proj.find_clip(clip_id).ok_or_else(|| anyhow!("Clip not found"))?;
+            let asset = proj.media_assets.get(&clip.media_asset_id).ok_or_else(|| anyhow!("Asset not found"))?;
+            (
+                PathBuf::from(&asset.source_path),
+                clip.source_range.start_time.to_seconds(),
+                clip.source_range.duration.to_seconds(),
+                proj.width,
+                proj.height,
+            )
+        };
+
+        let rep = analyze_and_stabilize_clip(&src_vid, in_s, dur_s, smoothness, max_crop, w, h)?;
+        let mut store = self.store.lock().unwrap();
+        let handle = store.mutate_branch(branch, format!("Stabilize clip {clip_id}"), |proj| {
+            let clip = proj.find_clip_mut(clip_id).ok_or_else(|| anyhow!("Clip not found"))?;
+            clip.animated_transform = rep.transform.clone();
+            if td_strength > 0.005 {
+                clip.vfx_dag.temporal_denoise_strength = td_strength;
+            }
+            Ok(())
+        })?;
+        Ok(tool_ok(
+            format!("Stabilized clip {clip_id} ({} proxy frames, max_jitter={:.1}px, adaptive_scale={:.3}x, temporal_denoise={:.2}) ({})", rep.frames_analyzed, rep.max_jitter_px, rep.adaptive_scale, td_strength, handle.handle),
+            json!({ "state_handle": handle.handle, "frames_analyzed": rep.frames_analyzed, "max_jitter_px": rep.max_jitter_px, "adaptive_scale": rep.adaptive_scale }),
+            None,
+        ))
+    }
+
+    fn tool_rag_ingest(&self, args: &Value) -> Result<Value> {
+        let sources: Vec<String> = args["sources"]
+            .as_array()
+            .ok_or_else(|| anyhow!("Missing sources array"))?
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        let niche = args.get("niche_tag").and_then(|v| v.as_str()).unwrap_or("viral_reel");
+        let db_path = default_rag_db_path();
+        let script = Self::repo_root_dir().join("tools/reel_harvester/harvester.py");
+
+        let mut cmd = std::process::Command::new("python3");
+        cmd.arg(&script)
+            .arg("--niche")
+            .arg(niche)
+            .arg("--db")
+            .arg(&db_path);
+        for s in &sources {
+            cmd.arg(s);
+        }
+        let out = cmd.output()?;
+        if !out.status.success() {
+            return Err(anyhow!("harvester.py failed: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+        let parsed: Value = serde_json::from_slice(&out.stdout)?;
+        Ok(tool_ok(
+            format!("Ingested {} viral edit blueprints into {} (skipped {} duplicates)", parsed["ingested_count"], db_path.display(), parsed["skipped_duplicates"]),
+            parsed,
+            None,
+        ))
+    }
+
+    fn tool_rag_search(&self, args: &Value) -> Result<Value> {
+        let query = args["query"].as_str().ok_or_else(|| anyhow!("Missing query"))?;
+        let clip_count = args.get("clip_count").and_then(|v| v.as_u64()).map(|v| v as usize);
+        let target_bpm = args.get("target_bpm").and_then(|v| v.as_f64());
+        let top_k = args.get("top_k").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+        let db_path = default_rag_db_path();
+        let hits = search_blueprints(&db_path, query, clip_count, target_bpm, top_k)?;
+        let summary = hits
+            .iter()
+            .map(|h| format!("{} (score={:.2}, {:.0} BPM, {} cuts)", h.blueprint.blueprint_id, h.score, h.blueprint.audio_profile.bpm, h.blueprint.pacing_timeline.len()))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Ok(tool_ok(
+            format!("Top {} Viral Edit RAG matches for '{}': {}", hits.len(), query, summary),
+            json!({ "db_path": db_path.to_string_lossy(), "hits": hits }),
+            None,
+        ))
+    }
+
+    fn tool_apply_rag_blueprint(&self, branch: &str, args: &Value) -> Result<Value> {
+        let bp_id = args["blueprint_id"].as_str().ok_or_else(|| anyhow!("Missing blueprint_id"))?;
+        let db_path = default_rag_db_path();
+        let bp = get_blueprint_by_id(&db_path, bp_id)?
+            .ok_or_else(|| anyhow!("Blueprint '{bp_id}' not found in {}", db_path.display()))?;
+
+        let requested_ids: Vec<String> = args
+            .get("clip_ids")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+
+        let mut shots_applied = 0usize;
+        let mut store = self.store.lock().unwrap();
+        let handle = store.mutate_branch(branch, format!("Apply Viral RAG Blueprint {bp_id}"), |proj| {
+            let fps = proj.fps.max(24.0);
+            if let Some(v1) = proj.timeline.tracks.iter_mut().find(|t| t.kind == TrackKind::Video) {
+                let mut cursor_s = 0.0_f64;
+                let mut shot_idx = 0usize;
+                for item in &mut v1.items {
+                    let TimelineItem::Clip(clip) = item else { continue; };
+                    if !requested_ids.is_empty() && !requested_ids.contains(&clip.id) {
+                        continue;
+                    }
+                    let shot = &bp.pacing_timeline[shot_idx % bp.pacing_timeline.len().max(1)];
+                    let dur = shot.duration_s.min(clip.source_range.duration.to_seconds()).max(0.4);
+                    clip.source_range.duration = RationalTime::from_seconds(dur, fps);
+                    clip.timeline_start = RationalTime::from_seconds(cursor_s, fps);
+
+                    // Apply blueprint camera motion
+                    clip.animated_transform = match shot.camera_motion.as_str() {
+                        "spring_zoom_punch" => AnimatedTransform::spring_zoom_punch(1.11, (dur * 0.6).min(0.6)),
+                        "punch_in_hold" => AnimatedTransform::handheld_drift(1.13, 0.8, dur),
+                        _ => AnimatedTransform::handheld_drift(1.05, 0.85, dur),
+                    };
+
+                    // Apply blueprint speed ramp if specified
+                    if let Some(sr_preset) = &shot.speed_ramp_preset {
+                        clip.time_remap = Some(TimeRemapTrack::from_preset(sr_preset, dur, true));
+                    }
+
+                    // Apply blueprint GPU transition
+                    if shot.transition_in != "cut" {
+                        clip.transition_in = Some(ClipTransition {
+                            kind: parse_transition_kind(&shot.transition_in),
+                            duration_s: (dur * 0.30).min(0.32),
+                        });
+                    }
+
+                    // Apply blueprint Color DNA node
+                    let mut node = ColorNode::primary_default(format!("RAG DNA: {}", bp.title));
+                    node.temperature_k = bp.color_dna.estimated_temp_k;
+                    node.contrast = (bp.color_dna.contrast_ratio / 4.5).clamp(1.02, 1.34);
+                    node.saturation = bp.color_dna.avg_saturation.clamp(0.8, 1.35);
+                    node.lift = [bp.color_dna.shadow_lift; 3];
+                    clip.color_dag.nodes.push(node);
+
+                    cursor_s += dur;
+                    shot_idx += 1;
+                    shots_applied += 1;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(tool_ok(
+            format!("Applied Viral Edit RAG Blueprint '{}' ({:.0} BPM) across {} clips ({})", bp.title, bp.audio_profile.bpm, shots_applied, handle.handle),
+            json!({ "state_handle": handle.handle, "blueprint_id": bp_id, "shots_applied": shots_applied }),
+            None,
+        ))
+    }
+
+    fn tool_insert_generative_object(&self, branch: &str, args: &Value) -> Result<Value> {
+        let clip_id = args["clip_id"].as_str().ok_or_else(|| anyhow!("Missing clip_id"))?;
+        let src_vid = self.resolve_clip_source_path(branch, clip_id)?;
+        let in_s = args["in_s"].as_f64().unwrap_or(0.0);
+        let out_s = args["out_s"].as_f64().unwrap_or(in_s + 2.5);
+        let ref_img = args["reference_image"].as_str().ok_or_else(|| anyhow!("Missing reference_image"))?;
+        let prompt = args["prompt"].as_str().ok_or_else(|| anyhow!("Missing prompt"))?;
+        let mask_spec = args.get("mask_spec").cloned().unwrap_or_else(|| json!({ "mode": "bbox_norm", "bbox_norm": [0.35, 0.35, 0.30, 0.30] }));
+        let adapter = args.get("adapter").and_then(|v| v.as_str()).unwrap_or("wan21_vace");
+        let model_tier = args.get("model_tier").and_then(|v| v.as_str()).unwrap_or("1.3b_t4_fast");
+        let endpoint = args.get("worker_endpoint").and_then(|v| v.as_str()).unwrap_or("");
+
+        let py_dir = Self::repo_root_dir().join("sidecar/neural/tasks");
+        let vace_work = self.work_dir.join("vace");
+        let py_code = format!(
+            "import sys, json; sys.path.insert(0, {}); from vace_client import run_vace_insertion; res = run_vace_insertion({}, {}, {:.3}, {:.3}, {}, {}, {}, {}, {}, {}, {}); print(json.dumps(res))",
+            serde_json::to_string(&py_dir.to_string_lossy().to_string())?,
+            serde_json::to_string(&src_vid.to_string_lossy().to_string())?,
+            serde_json::to_string(clip_id)?,
+            in_s,
+            out_s,
+            serde_json::to_string(ref_img)?,
+            serde_json::to_string(&mask_spec)?,
+            serde_json::to_string(prompt)?,
+            serde_json::to_string(adapter)?,
+            serde_json::to_string(model_tier)?,
+            serde_json::to_string(endpoint)?,
+            serde_json::to_string(&vace_work.to_string_lossy().to_string())?,
+        );
+        let out = std::process::Command::new("python3").args(["-c", &py_code]).output()?;
+        if !out.status.success() {
+            return Err(anyhow!("vace_client.py failed: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+        let job: Value = serde_json::from_slice(&out.stdout)?;
+        let out_mp4 = job["output_layers"]["composited_mp4"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Missing composited_mp4 in VACE job result"))?
+            .to_string();
+        let exp_comp = job["boundary_match"]["exposure_comp_stops"].as_f64().unwrap_or(0.0) as f32;
+        let asset = probe_media(Path::new(&out_mp4), false)?;
+        let asset_id = asset.id.clone();
+
+        let mut store = self.store.lock().unwrap();
+        let handle = store.mutate_branch(branch, format!("Splice Tier-3 {adapter} insertion"), |proj| {
+            let fps = proj.fps.max(24.0);
+            proj.media_assets.insert(asset_id.clone(), asset.clone());
+            if let Some(clip) = proj.find_clip_mut(clip_id) {
+                clip.media_asset_id = asset_id.clone();
+                clip.source_range = TimeRange::from_seconds(0.0, (out_s - in_s).max(0.3), fps);
+                if exp_comp.abs() > 0.01 {
+                    let mut bn = ColorNode::primary_default("VACE Boundary Exposure Match");
+                    bn.exposure_stops = exp_comp;
+                    clip.color_dag.nodes.push(bn);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(tool_ok(
+            format!("Completed Tier-3 '{adapter}' object insertion [{in_s:.2}s..{out_s:.2}s] (remote_gpu={}, boundary_exp={exp_comp:+.2} stops) -> {} ({})", job["used_remote_gpu"], out_mp4, handle.handle),
+            json!({ "state_handle": handle.handle, "job": job }),
             None,
         ))
     }

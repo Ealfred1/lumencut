@@ -1,8 +1,17 @@
+pub mod dialogue_match;
 pub mod dsp;
 pub mod metrics;
+pub mod sfx;
+pub mod voice_iso;
 
+pub use dialogue_match::{compute_dialogue_profile, match_dialogue_interleaved, DialogueProfile};
 pub use dsp::{apply_highpass, normalize_loudness, spectral_sidechain_duck_mono};
 pub use metrics::{analyze_audio_metrics, detect_beat_grid, AudioMetrics};
+pub use sfx::{
+    default_sfx_db_path, find_peak_offset_s, index_sfx_folder, resolve_or_synthesize_sfx,
+    synthesize_procedural_sfx_stereo, SfxEntry,
+};
+pub use voice_iso::{isolate_voice_interleaved, isolate_voice_mono, VoiceIsolationConfig};
 
 use anyhow::{Context, Result};
 use std::path::Path;
@@ -103,5 +112,42 @@ mod tests {
         let grid = detect_beat_grid(&samples, sr, 1);
         assert!(grid.beats_s.len() >= 6, "Expected >=6 beats, found {}", grid.beats_s.len());
         assert!((grid.bpm - 120.0).abs() < 6.0, "Expected ~120 BPM, got {}", grid.bpm);
+    }
+
+    #[test]
+    fn voice_isolation_dialogue_match_and_procedural_sfx_work() {
+        let sr = 48_000u32;
+        // 1. Voice Isolation reduces background noise while preserving 500 Hz speech burst
+        let mut noisy = vec![0.0_f32; sr as usize * 2];
+        let mut rng: u32 = 42;
+        for i in 0..noisy.len() {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let n = (((rng >> 8) as f32 / 8_388_608.0) - 1.0) * 0.04;
+            let speech = if i > sr as usize / 2 && i < (sr as usize * 3) / 2 {
+                0.35 * (2.0 * std::f32::consts::PI * 500.0 * i as f32 / sr as f32).sin()
+            } else {
+                0.0
+            };
+            noisy[i] = n + speech;
+        }
+        let cfg = VoiceIsolationConfig { enabled: true, ..Default::default() };
+        let cleaned = isolate_voice_mono(&noisy, sr, cfg);
+        let quiet_in: f32 = noisy[2048..16384].iter().map(|x| x * x).sum::<f32>().sqrt();
+        let quiet_out: f32 = cleaned[2048..16384].iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!(quiet_out < quiet_in * 0.55, "Expected noise reduction in pause: {quiet_out} vs {quiet_in}");
+
+        // 2. Dialogue Match 32-band LTAS
+        let prof = compute_dialogue_profile(&cleaned, sr, 1);
+        assert_eq!(prof.ltas_db.len(), 32);
+        let mut target = cleaned.clone();
+        match_dialogue_interleaved(&mut target, &prof, sr, 1, 0.8, true);
+
+        // 3. Procedural DSP SFX & SQLite Index
+        let tmp_dir = std::env::temp_dir().join("lumencut_sfx_test");
+        let db = tmp_dir.join("index.sqlite");
+        let cue = resolve_or_synthesize_sfx(&db, "whoosh", 0.6, &tmp_dir).unwrap();
+        assert!(std::path::Path::new(&cue.file_path).exists());
+        assert!(cue.peak_offset_s > 0.1 && cue.peak_offset_s < 0.5);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

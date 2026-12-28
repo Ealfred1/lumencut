@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lumencut.dev/schemas/edit_blueprint.schema.json",
+  "title": "LumenCut ViralEditBlueprint",
+  "description": "Structured editing DNA extracted from reference viral Reels/TikToks/Shorts and indexed in ~/.lumencut/rag/blueprints.db.",
+  "type": "object",
+  "required": [
+    "blueprint_id",
+    "title",
+    "niche_tags",
+    "energy_score",
+    "duration_s",
+    "aspect_ratio",
+    "audio_profile",
+    "pacing_timeline",
+    "color_dna",
+    "caption_grammar"
+  ],
+  "properties": {
+    "blueprint_id": { "type": "string" },
+    "source_sha256": { "type": "string" },
+    "title": { "type": "string" },
+    "niche_tags": { "type": "array", "items": { "type": "string" } },
+    "energy_score": { "type": "number", "minimum": 1.0, "maximum": 10.0 },
+    "duration_s": { "type": "number", "minimum": 1.0 },
+    "aspect_ratio": { "type": "string", "enum": ["9:16", "16:9", "1:1", "4:5"] },
+    "hook_duration_s": { "type": "number" },
+    "audio_profile": {
+      "type": "object",
+      "required": ["bpm", "beat_sync_offset_ms", "drop_timestamps_s"],
+      "properties": {
+        "bpm": { "type": "number" },
+        "beat_sync_offset_ms": { "type": "number" },
+        "drop_timestamps_s": { "type": "array", "items": { "type": "number" } },
+        "target_lufs": { "type": "number" },
+        "has_dialogue": { "type": "boolean" }
+      }
+    },
+    "pacing_timeline": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["shot_index", "start_s", "duration_s", "camera_motion", "transition_in"],
+        "properties": {
+          "shot_index": { "type": "integer" },
+          "start_s": { "type": "number" },
+          "duration_s": { "type": "number" },
+          "camera_motion": { "type": "string", "enum": ["static", "handheld_drift", "punch_in_hold", "spring_zoom_punch", "slow_push_in", "whip_tilt"] },
+          "speed_ramp_preset": { "type": ["string", "null"] },
+          "transition_in": { "type": "string", "enum": ["cut", "cross_dissolve", "zoom_punch", "whip_pan", "film_burn", "paper_rip"] },
+          "sfx_cue": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "color_dna": {
+      "type": "object",
+      "required": ["contrast_ratio", "estimated_temp_k", "avg_saturation", "subject_bg_stop_delta"],
+      "properties": {
+        "contrast_ratio": { "type": "number" },
+        "shadow_lift": { "type": "number" },
+        "estimated_temp_k": { "type": "number" },
+        "avg_saturation": { "type": "number" },
+        "subject_bg_stop_delta": { "type": "number" },
+        "film_grain": { "type": "number" },
+        "halation": { "type": "number" }
+      }
+    },
+    "caption_grammar": {
+      "type": "object",
+      "required": ["enabled", "words_per_chunk", "y_safe_zone_pct", "template_id"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "words_per_chunk": { "type": "integer" },
+        "y_safe_zone_pct": { "type": "number" },
+        "template_id": { "type": "string" },
+        "accent_hex": { "type": "string" }
+      }
+    },
+    "embedding": {
+      "type": "array",
+      "description": "Normalized dense feature/text embedding vector for cosine-similarity retrieval.",
+      "items": { "type": "number" }
+    }
+  }
+}

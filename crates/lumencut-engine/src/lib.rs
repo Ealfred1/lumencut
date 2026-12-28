@@ -3,6 +3,7 @@ pub mod gpu;
 pub mod graphics;
 pub mod media;
 pub mod qc;
+pub mod stabilize;
 pub mod timeline_renderer;
 pub mod vision_matte;
 
@@ -14,6 +15,7 @@ pub use media::{
     probe_media,
 };
 pub use qc::{run_qc_gate, QcCheck, QcReport, QcSeverity};
+pub use stabilize::{analyze_and_stabilize_clip, StabilizationReport};
 pub use timeline_renderer::{
     apply_transform_2d, render_timeline_to_mp4, TimelineExportOptions, TimelineRenderStats,
 };

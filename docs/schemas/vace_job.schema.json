@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lumencut.dev/schemas/vace_job.schema.json",
+  "title": "LumenCut Tier3ObjectInsertionJob",
+  "description": "Contract between local LumenCut vace_client.py and pluggable Colab GPU object-insertion workers (Wan2.1-VACE / Wan2.2 VACE Lightning / DBL-Insert / OmniInsert / VideoAnydoor).",
+  "type": "object",
+  "required": ["job_id", "clip_id", "in_s", "out_s", "adapter", "model_tier", "prompt", "reference_image_path"],
+  "properties": {
+    "job_id": { "type": "string" },
+    "clip_id": { "type": "string" },
+    "in_s": { "type": "number", "minimum": 0.0 },
+    "out_s": { "type": "number", "minimum": 0.1 },
+    "adapter": {
+      "type": "string",
+      "enum": ["wan21_vace", "wan22_vace_lightning", "dbl_insert", "omni_insert", "video_anydoor"]
+    },
+    "model_tier": {
+      "type": "string",
+      "enum": ["1.3b_t4_fast", "14b_a100_hero", "dbl_layered_rgba"]
+    },
+    "prompt": { "type": "string" },
+    "negative_prompt": { "type": "string" },
+    "reference_image_path": { "type": "string" },
+    "mask_spec": {
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["mask_video", "mask_png", "bbox_norm", "point_prompt"] },
+        "path": { "type": "string" },
+        "bbox_norm": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
+      }
+    },
+    "worker_endpoint": { "type": "string" },
+    "teacache_enabled": { "type": "boolean", "default": true },
+    "output_layers": {
+      "type": "object",
+      "properties": {
+        "composited_mp4": { "type": "string" },
+        "fg_rgba_mov": { "type": "string", "description": "Optional explicit RGBA foreground layer from DBL-Insert for ACES compositing." },
+        "shadow_reflection_mp4": { "type": "string", "description": "Optional explicit shadow/reflection pass from DBL-Insert." }
+      }
+    },
+    "boundary_match": {
+      "type": "object",
+      "properties": {
+        "delta_luma_in": { "type": "number" },
+        "delta_luma_out": { "type": "number" },
+        "exposure_comp_stops": { "type": "number" },
+        "grain_sigma": { "type": "number" }
+      }
+    },
+    "status": {
+      "type": "string",
+      "enum": ["queued", "uploading", "running", "harmonizing", "completed", "failed"]
+    }
+  }
+}

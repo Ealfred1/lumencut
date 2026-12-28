@@ -12,3 +12,5 @@ serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 loro.workspace = true
+rusqlite.workspace = true
+dirs.workspace = true

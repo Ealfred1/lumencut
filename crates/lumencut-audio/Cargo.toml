@@ -12,4 +12,6 @@ serde_json.workspace = true
 ebur128.workspace = true
 rustfft.workspace = true
 hound.workspace = true
+rusqlite.workspace = true
+dirs.workspace = true
 lumencut-scene = { path = "../lumencut-scene" }

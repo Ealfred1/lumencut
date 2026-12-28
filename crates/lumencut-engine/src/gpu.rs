@@ -16,6 +16,30 @@ pub const SCOPES_COMPUTE_WGSL: &str = include_str!("shaders/scopes_compute.wgsl"
 pub const TRANSITIONS_WGSL: &str = include_str!("shaders/transitions.wgsl");
 pub const FX_EMITTER_WGSL: &str = include_str!("shaders/fx_emitter.wgsl");
 pub const LENS_BOKEH_WGSL: &str = include_str!("shaders/lens_bokeh.wgsl");
+pub const MOTION_BLUR_WGSL: &str = include_str!("shaders/motion_blur.wgsl");
+pub const PLANAR_WARP_WGSL: &str = include_str!("shaders/planar_warp.wgsl");
+pub const TEMPORAL_DENOISE_WGSL: &str = include_str!("shaders/temporal_denoise.wgsl");
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MotionBlurUniforms {
+    params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct PlanarWarpUniforms {
+    h_row0: [f32; 4],
+    h_row1: [f32; 4],
+    h_row2: [f32; 4],
+    cfg: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TemporalDenoiseUniforms {
+    cfg: [f32; 4],
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -82,6 +106,9 @@ pub fn validate_all_wgsl_shaders() -> Result<()> {
         ("transitions.wgsl", TRANSITIONS_WGSL),
         ("fx_emitter.wgsl", FX_EMITTER_WGSL),
         ("lens_bokeh.wgsl", LENS_BOKEH_WGSL),
+        ("motion_blur.wgsl", MOTION_BLUR_WGSL),
+        ("planar_warp.wgsl", PLANAR_WARP_WGSL),
+        ("temporal_denoise.wgsl", TEMPORAL_DENOISE_WGSL),
     ];
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
@@ -111,6 +138,9 @@ pub struct GpuRenderer {
     transition_pipeline: wgpu::ComputePipeline,
     fx_emitter_pipeline: wgpu::ComputePipeline,
     lens_bokeh_pipeline: wgpu::ComputePipeline,
+    motion_blur_pipeline: wgpu::ComputePipeline,
+    planar_warp_pipeline: wgpu::ComputePipeline,
+    temporal_denoise_pipeline: wgpu::ComputePipeline,
 }
 
 impl GpuRenderer {
@@ -172,6 +202,18 @@ impl GpuRenderer {
         let lens_bokeh_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("lens_bokeh"),
             source: wgpu::ShaderSource::Wgsl(LENS_BOKEH_WGSL.into()),
+        });
+        let motion_blur_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("motion_blur"),
+            source: wgpu::ShaderSource::Wgsl(MOTION_BLUR_WGSL.into()),
+        });
+        let planar_warp_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("planar_warp"),
+            source: wgpu::ShaderSource::Wgsl(PLANAR_WARP_WGSL.into()),
+        });
+        let temporal_denoise_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("temporal_denoise"),
+            source: wgpu::ShaderSource::Wgsl(TEMPORAL_DENOISE_WGSL.into()),
         });
 
         let grade_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
@@ -238,6 +280,30 @@ impl GpuRenderer {
             compilation_options: Default::default(),
             cache: None,
         });
+        let motion_blur_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("motion_blur_pipeline"),
+            layout: None,
+            module: &motion_blur_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let planar_warp_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("planar_warp_pipeline"),
+            layout: None,
+            module: &planar_warp_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let temporal_denoise_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("temporal_denoise_pipeline"),
+            layout: None,
+            module: &temporal_denoise_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
 
         Ok(Self {
             device,
@@ -251,6 +317,9 @@ impl GpuRenderer {
             transition_pipeline,
             fx_emitter_pipeline,
             lens_bokeh_pipeline,
+            motion_blur_pipeline,
+            planar_warp_pipeline,
+            temporal_denoise_pipeline,
         })
     }
 
@@ -873,6 +942,129 @@ impl GpuRenderer {
         });
 
         self.dispatch_and_readback_hdr(&self.lens_bokeh_pipeline, &bg, &tex_out, width, height)
+    }
+
+    /// Execute native Metal/wgpu Speed-Ramp Velocity Motion Blur pass (`motion_blur.wgsl`).
+    pub fn apply_motion_blur(
+        &self,
+        frame: &RgbaImage,
+        strength: f32,
+        dir_xy: [f32; 2],
+        radial_mix: f32,
+    ) -> Result<RgbaImage> {
+        if strength <= 0.005 {
+            return Ok(frame.clone());
+        }
+        let width = frame.width();
+        let height = frame.height();
+        let tex_src = self.upload_rgba8_texture("mb_src", frame);
+        let tex_out = self.create_hdr_storage_tex("mb_out", width, height);
+        let u = MotionBlurUniforms {
+            params: [strength.clamp(0.0, 1.0), dir_xy[0], dir_xy[1], radial_mix.clamp(0.0, 1.0)],
+        };
+        let u_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("mb_u"),
+            contents: bytemuck::bytes_of(&u),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let vs = tex_src.create_view(&Default::default());
+        let vo = tex_out.create_view(&Default::default());
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_mb"),
+            layout: &self.motion_blur_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&vs) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vo) },
+                wgpu::BindGroupEntry { binding: 2, resource: u_buf.as_entire_binding() },
+            ],
+        });
+        self.dispatch_and_readback_hdr(&self.motion_blur_pipeline, &bg, &tex_out, width, height)
+    }
+
+    /// Execute native Metal/wgpu 3x3 Homography Planar Surface Replacement pass (`planar_warp.wgsl`).
+    pub fn apply_planar_warp(
+        &self,
+        base_frame: &RgbaImage,
+        overlay_frame: &RgbaImage,
+        inv_h_3x3: [f32; 9],
+        opacity: f32,
+        feather: f32,
+    ) -> Result<RgbaImage> {
+        let width = base_frame.width();
+        let height = base_frame.height();
+        let tex_base = self.upload_rgba8_texture("pw_base", base_frame);
+        let tex_ov = self.upload_rgba8_texture("pw_ov", overlay_frame);
+        let tex_out = self.create_hdr_storage_tex("pw_out", width, height);
+        let u = PlanarWarpUniforms {
+            h_row0: [inv_h_3x3[0], inv_h_3x3[1], inv_h_3x3[2], 0.0],
+            h_row1: [inv_h_3x3[3], inv_h_3x3[4], inv_h_3x3[5], 0.0],
+            h_row2: [inv_h_3x3[6], inv_h_3x3[7], inv_h_3x3[8], 0.0],
+            cfg: [opacity.clamp(0.0, 1.0), feather.clamp(0.004, 0.15), 1.0, 0.0],
+        };
+        let u_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("pw_u"),
+            contents: bytemuck::bytes_of(&u),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let vb = tex_base.create_view(&Default::default());
+        let vov = tex_ov.create_view(&Default::default());
+        let vo = tex_out.create_view(&Default::default());
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_pw"),
+            layout: &self.planar_warp_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&vb) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vov) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&vo) },
+                wgpu::BindGroupEntry { binding: 3, resource: u_buf.as_entire_binding() },
+            ],
+        });
+        self.dispatch_and_readback_hdr(&self.planar_warp_pipeline, &bg, &tex_out, width, height)
+    }
+
+    /// Execute native Metal/wgpu Pre-ACES Temporal Bilateral Denoise pass (`temporal_denoise.wgsl`).
+    pub fn apply_temporal_denoise(
+        &self,
+        curr_frame: &RgbaImage,
+        prev_frame: &RgbaImage,
+        strength: f32,
+    ) -> Result<RgbaImage> {
+        if strength <= 0.005 {
+            return Ok(curr_frame.clone());
+        }
+        let width = curr_frame.width();
+        let height = curr_frame.height();
+        let prev_resized = if prev_frame.width() != width || prev_frame.height() != height {
+            Some(image::imageops::resize(prev_frame, width, height, image::imageops::FilterType::Triangle))
+        } else {
+            None
+        };
+        let pf = prev_resized.as_ref().unwrap_or(prev_frame);
+        let tex_curr = self.upload_rgba8_texture("td_curr", curr_frame);
+        let tex_prev = self.upload_rgba8_texture("td_prev", pf);
+        let tex_out = self.create_hdr_storage_tex("td_out", width, height);
+        let u = TemporalDenoiseUniforms {
+            cfg: [strength.clamp(0.0, 1.0), 0.085, 0.35, 1.0],
+        };
+        let u_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("td_u"),
+            contents: bytemuck::bytes_of(&u),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let vc = tex_curr.create_view(&Default::default());
+        let vp = tex_prev.create_view(&Default::default());
+        let vo = tex_out.create_view(&Default::default());
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_td"),
+            layout: &self.temporal_denoise_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&vc) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vp) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&vo) },
+                wgpu::BindGroupEntry { binding: 3, resource: u_buf.as_entire_binding() },
+            ],
+        });
+        self.dispatch_and_readback_hdr(&self.temporal_denoise_pipeline, &bg, &tex_out, width, height)
     }
 
     fn dispatch_and_readback_hdr(

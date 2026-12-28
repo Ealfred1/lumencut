@@ -427,6 +427,114 @@ pub struct FxEmitterEffect {
     pub suppress_warm_sparks: bool,
     pub suppress_y_min: f32,
     pub clip_duration_s: f64,
+    /// Optional cached `.track.json` path binding nozzle positions per frame (zero manual keyframes)
+    #[serde(default)]
+    pub track_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanarOverlay {
+    pub id: String,
+    pub enabled: bool,
+    pub track_path: String,
+    pub replacement_media_path: String,
+    pub feather: f32,
+    pub opacity: f32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct TimeRemapPoint {
+    /// Clip-local output time in seconds
+    pub time_s: f64,
+    /// Playback speed multiplier (0.15x .. 8.0x)
+    pub speed: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeRemapTrack {
+    pub enabled: bool,
+    pub optical_flow: bool,
+    pub motion_blur_strength: f32,
+    pub preset: String,
+    pub points: Vec<TimeRemapPoint>,
+}
+
+impl TimeRemapTrack {
+    pub fn from_preset(preset: &str, duration_s: f64, optical_flow: bool) -> Self {
+        let d = duration_s.max(0.5);
+        let points = match preset {
+            "hero_bullet_time" => vec![
+                TimeRemapPoint { time_s: 0.0, speed: 2.2 },
+                TimeRemapPoint { time_s: d * 0.22, speed: 0.30 },
+                TimeRemapPoint { time_s: d * 0.72, speed: 0.30 },
+                TimeRemapPoint { time_s: d, speed: 2.0 },
+            ],
+            "flash_in_out" => vec![
+                TimeRemapPoint { time_s: 0.0, speed: 3.5 },
+                TimeRemapPoint { time_s: d * 0.18, speed: 1.0 },
+                TimeRemapPoint { time_s: d * 0.82, speed: 1.0 },
+                TimeRemapPoint { time_s: d, speed: 3.5 },
+            ],
+            "smooth_whip_accel" => vec![
+                TimeRemapPoint { time_s: 0.0, speed: 0.85 },
+                TimeRemapPoint { time_s: d * 0.65, speed: 1.10 },
+                TimeRemapPoint { time_s: d, speed: 3.80 },
+            ],
+            _ => vec![
+                // montage_drop_dip: fast entry -> dramatic slow-mo dip on drop -> snappy exit
+                TimeRemapPoint { time_s: 0.0, speed: 2.6 },
+                TimeRemapPoint { time_s: d * 0.28, speed: 0.45 },
+                TimeRemapPoint { time_s: d * 0.68, speed: 0.65 },
+                TimeRemapPoint { time_s: d, speed: 2.2 },
+            ],
+        };
+        Self {
+            enabled: true,
+            optical_flow,
+            motion_blur_strength: 0.65,
+            preset: preset.to_string(),
+            points,
+        }
+    }
+
+    pub fn velocity_at(&self, t_s: f64) -> f32 {
+        if !self.enabled || self.points.is_empty() {
+            return 1.0;
+        }
+        if self.points.len() == 1 || t_s <= self.points[0].time_s {
+            return self.points[0].speed.clamp(0.15, 8.0);
+        }
+        let last = self.points.last().unwrap();
+        if t_s >= last.time_s {
+            return last.speed.clamp(0.15, 8.0);
+        }
+        for w in self.points.windows(2) {
+            let a = w[0];
+            let b = w[1];
+            if t_s >= a.time_s && t_s <= b.time_s {
+                let u = ((t_s - a.time_s) / (b.time_s - a.time_s).max(1e-6)).clamp(0.0, 1.0) as f32;
+                // Smoothstep cubic Bezier ease between velocity knots
+                let s = u * u * (3.0 - 2.0 * u);
+                return (a.speed + (b.speed - a.speed) * s).clamp(0.15, 8.0);
+            }
+        }
+        1.0
+    }
+
+    /// Integrate velocity curve to map output time `out_t_s` -> source clip time `src_t_s`.
+    pub fn source_time_at(&self, out_t_s: f64) -> f64 {
+        if !self.enabled || self.points.is_empty() || out_t_s <= 0.0 {
+            return out_t_s.max(0.0);
+        }
+        let steps = ((out_t_s * 60.0).ceil() as usize).clamp(4, 1200);
+        let dt = out_t_s / steps as f64;
+        let mut acc = 0.0_f64;
+        for i in 0..steps {
+            let mid_t = (i as f64 + 0.5) * dt;
+            acc += self.velocity_at(mid_t) as f64 * dt;
+        }
+        acc
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -460,6 +568,10 @@ pub struct SpatialVfxDag {
     pub fx_emitters: Vec<FxEmitterEffect>,
     #[serde(default)]
     pub lens_bokeh: Option<LensBokehEffect>,
+    #[serde(default)]
+    pub planar_overlays: Vec<PlanarOverlay>,
+    #[serde(default)]
+    pub temporal_denoise_strength: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -475,6 +587,8 @@ pub struct Clip {
     pub animated_transform: crate::animation::AnimatedTransform,
     #[serde(default)]
     pub transition_in: Option<crate::animation::ClipTransition>,
+    #[serde(default)]
+    pub time_remap: Option<TimeRemapTrack>,
     pub speed_ramp: Vec<SpeedPoint>,
     pub color_dag: ColorDag,
     pub vfx_dag: SpatialVfxDag,
@@ -501,6 +615,7 @@ impl Clip {
             transform: Transform2D::default(),
             animated_transform: crate::animation::AnimatedTransform::default(),
             transition_in: None,
+            time_remap: None,
             speed_ramp: Vec::new(),
             color_dag: ColorDag::default(),
             vfx_dag: SpatialVfxDag::default(),
@@ -580,7 +695,26 @@ pub struct AudioBus {
     pub spectral_duck_depth_db: f32,
     pub spectral_duck_band_hz: [f32; 2],
     pub spatial_pan: f32,
+    #[serde(default)]
+    pub voice_iso_enabled: bool,
+    #[serde(default = "default_voice_iso_att")]
+    pub voice_iso_attenuation_db: f32,
+    #[serde(default = "default_voice_iso_gate")]
+    pub voice_iso_pause_gate_db: f32,
+    #[serde(default = "default_voice_iso_mix")]
+    pub voice_iso_dry_wet: f32,
+    #[serde(default)]
+    pub dialogue_match_ref_clip_id: Option<String>,
+    #[serde(default = "default_dialogue_match_str")]
+    pub dialogue_match_strength: f32,
+    #[serde(default)]
+    pub dialogue_match_room_tone: bool,
 }
+
+fn default_voice_iso_att() -> f32 { 25.0 }
+fn default_voice_iso_gate() -> f32 { 20.0 }
+fn default_voice_iso_mix() -> f32 { 0.92 }
+fn default_dialogue_match_str() -> f32 { 0.75 }
 
 impl AudioBus {
     pub fn dialogue_default() -> Self {
@@ -597,6 +731,13 @@ impl AudioBus {
             spectral_duck_depth_db: 0.0,
             spectral_duck_band_hz: [1000.0, 4000.0],
             spatial_pan: 0.0,
+            voice_iso_enabled: false,
+            voice_iso_attenuation_db: 25.0,
+            voice_iso_pause_gate_db: 20.0,
+            voice_iso_dry_wet: 0.92,
+            dialogue_match_ref_clip_id: None,
+            dialogue_match_strength: 0.75,
+            dialogue_match_room_tone: false,
         }
     }
 
@@ -614,6 +755,13 @@ impl AudioBus {
             spectral_duck_depth_db: -6.0,
             spectral_duck_band_hz: [1000.0, 4000.0],
             spatial_pan: 0.0,
+            voice_iso_enabled: false,
+            voice_iso_attenuation_db: 25.0,
+            voice_iso_pause_gate_db: 20.0,
+            voice_iso_dry_wet: 0.92,
+            dialogue_match_ref_clip_id: None,
+            dialogue_match_strength: 0.75,
+            dialogue_match_room_tone: false,
         }
     }
 }

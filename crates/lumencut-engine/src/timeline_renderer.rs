@@ -5,7 +5,9 @@ use crate::media::extract_audio_wav;
 use anyhow::{anyhow, Context, Result};
 use image::{Rgba, RgbaImage};
 use lumencut_audio::{
-    apply_highpass, normalize_loudness, read_wav_f32, spectral_sidechain_duck_mono, write_wav_f32,
+    apply_highpass, compute_dialogue_profile, isolate_voice_interleaved,
+    match_dialogue_interleaved, normalize_loudness, read_wav_f32, spectral_sidechain_duck_mono,
+    write_wav_f32, VoiceIsolationConfig,
 };
 use lumencut_scene::{Clip, Project, TimelineItem, TrackKind, Transform2D};
 use std::collections::HashMap;
@@ -184,12 +186,15 @@ pub fn render_timeline_to_mp4(
         .take()
         .ok_or_else(|| anyhow!("Failed to open encoder stdin"))?;
 
-    // Cache loaded subject masks & normal/depth maps per clip (8 GB RAM safe)
+    // Cache loaded subject masks, normal/depth maps, planar overlays & track JSONs (8 GB RAM safe)
     let mut mask_cache: HashMap<String, RgbaImage> = HashMap::new();
     let mut normal_cache: HashMap<String, RgbaImage> = HashMap::new();
+    let mut overlay_cache: HashMap<String, RgbaImage> = HashMap::new();
+    let mut track_json_cache: HashMap<String, serde_json::Value> = HashMap::new();
     let mut active_decoder: Option<(String, ClipDecoder)> = None;
     let mut active_mask_decoder: Option<(String, ClipDecoder)> = None;
     let mut prev_clip_tail: Option<RgbaImage> = None;
+    let mut prev_raw_frame: Option<RgbaImage> = None;
     let mut last_clip_id: Option<String> = None;
 
     for frame_idx in 0..total_frames {
@@ -264,6 +269,18 @@ pub fn render_timeline_to_mp4(
             // Apply keyframed/spring 2D transform (scale punch-ins, pans, rotation)
             let xform = clip.animated_transform.sample(local_t, &clip.transform);
             let mut transformed = apply_transform_2d(&raw_frame, &xform);
+
+            // Optional Pre-ACES Temporal Bilateral Denoise (`temporal_denoise.wgsl`)
+            if clip.vfx_dag.temporal_denoise_strength > 0.01 {
+                if let Some(prev_f) = &prev_raw_frame {
+                    if last_clip_id.as_deref() == Some(clip.id.as_str()) {
+                        if let Ok(denoised) = gpu.apply_temporal_denoise(&transformed, prev_f, clip.vfx_dag.temporal_denoise_strength) {
+                            transformed = denoised;
+                        }
+                    }
+                }
+            }
+            prev_raw_frame = Some(transformed.clone());
 
             // Pre-grade surgical spark/artifact cleanup if any FX emitter requests it
             for em in &clip.vfx_dag.fx_emitters {
@@ -340,11 +357,89 @@ pub fn render_timeline_to_mp4(
                 }
             }
 
-            // Execute native Metal GPU Procedural HDR FX Emitters (e.g. twin-bank blue turbo exhaust flames)
+            // Execute native Metal GPU Procedural HDR FX Emitters (with optional CoTracker3 `.track.json` nozzle binding!)
+            let local_frame_idx = (local_t * fps).round() as usize;
             for em in &clip.vfx_dag.fx_emitters {
                 if em.enabled {
-                    if let Ok(emitted) = gpu.apply_fx_emitter(&gpu_out, em, local_t, false) {
+                    let mut em_bound = em.clone();
+                    if let Some(tp) = &em.track_path {
+                        if !track_json_cache.contains_key(tp) && Path::new(tp).exists() {
+                            if let Ok(txt) = std::fs::read_to_string(tp) {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                                    track_json_cache.insert(tp.clone(), v);
+                                }
+                            }
+                        }
+                        if let Some(tjson) = track_json_cache.get(tp) {
+                            if let Some(pts) = tjson.get("points").and_then(|v| v.as_array()) {
+                                for (ni, nozzle) in em_bound.nozzles.iter_mut().enumerate() {
+                                    if let Some(pt) = pts.get(ni) {
+                                        if let Some(frames) = pt.get("frames").and_then(|v| v.as_array()) {
+                                            if let Some(fobj) = frames.get(local_frame_idx).or_else(|| frames.last()) {
+                                                if let Some(xy) = fobj.get("xy").and_then(|v| v.as_array()) {
+                                                    let x = xy.first().and_then(|v| v.as_f64()).unwrap_or(nozzle.start_xy[0] as f64) as f32;
+                                                    let y = xy.get(1).and_then(|v| v.as_f64()).unwrap_or(nozzle.start_xy[1] as f64) as f32;
+                                                    nozzle.start_xy = [x, y];
+                                                    nozzle.end_xy = [x, y];
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(emitted) = gpu.apply_fx_emitter(&gpu_out, &em_bound, local_t, false) {
                         gpu_out = emitted;
+                    }
+                }
+            }
+
+            // Execute native Metal GPU Planar Surface Replacement (`planar_warp.wgsl`)
+            for pl in &clip.vfx_dag.planar_overlays {
+                if !pl.enabled {
+                    continue;
+                }
+                if !track_json_cache.contains_key(&pl.track_path) && Path::new(&pl.track_path).exists() {
+                    if let Ok(txt) = std::fs::read_to_string(&pl.track_path) {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
+                            track_json_cache.insert(pl.track_path.clone(), v);
+                        }
+                    }
+                }
+                if !overlay_cache.contains_key(&pl.replacement_media_path) && Path::new(&pl.replacement_media_path).exists() {
+                    if let Ok(img) = image::open(&pl.replacement_media_path) {
+                        overlay_cache.insert(pl.replacement_media_path.clone(), img.to_rgba8());
+                    }
+                }
+                if let (Some(tjson), Some(ov_img)) = (track_json_cache.get(&pl.track_path), overlay_cache.get(&pl.replacement_media_path)) {
+                    if let Some(pframes) = tjson.get("planar_frames").and_then(|v| v.as_array()) {
+                        if let Some(pf) = pframes.get(local_frame_idx).or_else(|| pframes.last()) {
+                            if let Some(harr) = pf.get("inv_homography_3x3").and_then(|v| v.as_array()) {
+                                if harr.len() == 9 {
+                                    let mut inv_h = [0.0f32; 9];
+                                    for i in 0..9 {
+                                        inv_h[i] = harr[i].as_f64().unwrap_or(0.0) as f32;
+                                    }
+                                    if let Ok(warped) = gpu.apply_planar_warp(&gpu_out, ov_img, inv_h, pl.opacity, pl.feather) {
+                                        gpu_out = warped;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Execute native Metal GPU Speed-Ramp Velocity Motion Blur (`motion_blur.wgsl`) when speed > 1.5x
+            if let Some(remap) = &clip.time_remap {
+                if remap.enabled {
+                    let vel = remap.velocity_at(local_t);
+                    if vel > 1.5 {
+                        let mb_strength = (((vel - 1.5) / 2.5).clamp(0.0, 1.0)) * remap.motion_blur_strength;
+                        if let Ok(blurred) = gpu.apply_motion_blur(&gpu_out, mb_strength, [0.8, 0.2], 0.65) {
+                            gpu_out = blurred;
+                        }
                     }
                 }
             }
@@ -577,12 +672,38 @@ fn render_audio_master_wav(project: &Project, total_dur_s: f64, out_wav: &Path) 
     }
 
     if has_dialogue {
-        let hp = project
-            .audio_buses
-            .get("bus_dialogue")
-            .map(|b| b.eq_highpass_hz)
-            .unwrap_or(80.0);
+        let dlg_bus = project.audio_buses.get("bus_dialogue");
+        let hp = dlg_bus.map(|b| b.eq_highpass_hz).unwrap_or(80.0);
         apply_highpass(&mut dialogue_stem, sr, 2, hp);
+
+        // Native Rust Full-Band Voice Isolation (Fairlight parity) on bus_dialogue
+        if let Some(b) = dlg_bus {
+            if b.voice_iso_enabled {
+                isolate_voice_interleaved(
+                    &mut dialogue_stem,
+                    sr,
+                    2,
+                    VoiceIsolationConfig {
+                        enabled: true,
+                        attenuation_limit_db: b.voice_iso_attenuation_db,
+                        pause_gate_extra_db: b.voice_iso_pause_gate_db,
+                        dry_wet_mix: b.voice_iso_dry_wet,
+                    },
+                );
+            }
+            // Optional 32-band LTAS Dialogue Match + Room-Tone Fill
+            if b.dialogue_match_ref_clip_id.is_some() || b.dialogue_match_room_tone {
+                let ref_prof = compute_dialogue_profile(&dialogue_stem, sr, 2);
+                match_dialogue_interleaved(
+                    &mut dialogue_stem,
+                    &ref_prof,
+                    sr,
+                    2,
+                    b.dialogue_match_strength,
+                    b.dialogue_match_room_tone,
+                );
+            }
+        }
     }
 
     // Apply surgical STFT 1-4 kHz spectral sidechain ducking on music stem keyed to dialogue

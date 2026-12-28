@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://lumencut.dev/schemas/track_result.schema.json",
+  "title": "LumenCut TrackResult",
+  "description": "Cached per-frame 2D point tracks, planar 3x3 RANSAC homographies, or 3D camera solve produced by CoTracker3 / planar tracker / VGGSfM.",
+  "type": "object",
+  "required": ["track_id", "clip_id", "kind", "fps", "width", "height", "frame_count", "backend"],
+  "properties": {
+    "track_id": { "type": "string" },
+    "clip_id": { "type": "string" },
+    "source_path": { "type": "string" },
+    "kind": { "type": "string", "enum": ["points_2d", "planar_homography", "camera_3d"] },
+    "backend": { "type": "string", "enum": ["cotracker3_online", "opencv_lk_ransac", "vggsfm_colab", "analytical_fallback"] },
+    "fps": { "type": "number", "minimum": 1.0 },
+    "width": { "type": "integer", "minimum": 16 },
+    "height": { "type": "integer", "minimum": 16 },
+    "frame_count": { "type": "integer", "minimum": 1 },
+    "points": {
+      "type": "array",
+      "description": "Per-query-point trajectories in normalized [0..1] UV coordinates.",
+      "items": {
+        "type": "object",
+        "required": ["point_index", "query_xy", "frames"],
+        "properties": {
+          "point_index": { "type": "integer" },
+          "label": { "type": "string" },
+          "query_xy": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+          "frames": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["frame", "xy", "visible"],
+              "properties": {
+                "frame": { "type": "integer" },
+                "xy": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                "visible": { "type": "boolean" },
+                "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "planar_frames": {
+      "type": "array",
+      "description": "Per-frame 3x3 row-major homography matrix mapping unit quad [0..1]^2 to destination screen UV.",
+      "items": {
+        "type": "object",
+        "required": ["frame", "homography_3x3", "inv_homography_3x3", "corners_uv"],
+        "properties": {
+          "frame": { "type": "integer" },
+          "homography_3x3": { "type": "array", "items": { "type": "number" }, "minItems": 9, "maxItems": 9 },
+          "inv_homography_3x3": { "type": "array", "items": { "type": "number" }, "minItems": 9, "maxItems": 9 },
+          "corners_uv": {
+            "type": "array",
+            "minItems": 4,
+            "maxItems": 4,
+            "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+          },
+          "inlier_ratio": { "type": "number" }
+        }
+      }
+    },
+    "camera_3d": {
+      "type": "object",
+      "properties": {
+        "focal_mm": { "type": "number" },
+        "sensor_width_mm": { "type": "number" },
+        "blender_script_path": { "type": "string" },
+        "poses": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["frame", "position_xyz", "rotation_euler_deg"],
+            "properties": {
+              "frame": { "type": "integer" },
+              "position_xyz": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+              "rotation_euler_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+            }
+          }
+        }
+      }
+    }
+  }
+}
