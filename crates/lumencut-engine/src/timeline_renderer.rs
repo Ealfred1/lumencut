@@ -1,5 +1,4 @@
-use crate::color::RenderViewMode;
-use crate::gpu::GpuRenderer;
+use crate::gpu::{GpuRenderer, TimelineGpuFrameParams};
 use crate::graphics::composite_graphic_layers;
 use crate::media::extract_audio_wav;
 use anyhow::{anyhow, Context, Result};
@@ -290,31 +289,16 @@ pub fn render_timeline_to_mp4(
             // Apply keyframed/spring 2D transform (scale punch-ins, pans, rotation)
             let t_xform = Instant::now();
             let xform = clip.animated_transform.sample(local_t, &clip.transform);
-            let mut transformed = apply_transform_2d(&raw_frame, &xform);
+            let transformed = apply_transform_2d(&raw_frame, &xform);
             timings.transform_ms += t_xform.elapsed().as_secs_f64() * 1000.0;
 
-            // Optional Pre-ACES Temporal Bilateral Denoise (`temporal_denoise.wgsl`)
-            let t_pre_gpu = Instant::now();
-            if clip.vfx_dag.temporal_denoise_strength > 0.01 {
-                if let Some(prev_f) = &prev_raw_frame {
-                    if last_clip_id.as_deref() == Some(clip.id.as_str()) {
-                        if let Ok(denoised) = gpu.apply_temporal_denoise(&transformed, prev_f, clip.vfx_dag.temporal_denoise_strength) {
-                            transformed = denoised;
-                        }
-                    }
-                }
-            }
-            prev_raw_frame = Some(transformed.clone());
-
-            // Pre-grade surgical spark/artifact cleanup if any FX emitter requests it
-            for em in &clip.vfx_dag.fx_emitters {
-                if em.enabled && em.suppress_warm_sparks {
-                    if let Ok(cleaned) = gpu.apply_fx_emitter(&transformed, em, local_t, true) {
-                        transformed = cleaned;
-                    }
-                }
-            }
-            timings.gpu_wgsl_ms += t_pre_gpu.elapsed().as_secs_f64() * 1000.0;
+            let prev_for_denoise = if clip.vfx_dag.temporal_denoise_strength > 0.01
+                && last_clip_id.as_deref() == Some(clip.id.as_str())
+            {
+                prev_raw_frame.as_ref()
+            } else {
+                None
+            };
 
             // Load per-frame moving video mask OR static PNG mask, transformed identically to video frame!
             let t_mask = Instant::now();
@@ -361,34 +345,14 @@ pub fn render_timeline_to_mp4(
                 .as_ref()
                 .and_then(|k| normal_cache.get(k));
 
-            // Execute full multi-node Metal GPU pipeline (Micro-Grade -> Tier-1 Relight -> CAS Sharpen -> VFX)
-            let t_gpu = Instant::now();
-            let mut gpu_out = gpu
-                .process_frame(
-                    &transformed,
-                    normal_map,
-                    subj_mask,
-                    &clip.color_dag,
-                    &clip.vfx_dag.relight_lights,
-                    &clip.vfx_dag.shader_fx,
-                    RenderViewMode::Graded,
-                    frame_idx as f32,
-                )?
-                .image;
-
-            // Execute native Metal GPU Selective Shallow-DOF Optical Lens Bokeh (foreground stays 100% sharp)
-            if let Some(bokeh) = &clip.vfx_dag.lens_bokeh {
-                if bokeh.enabled {
-                    if let Ok(defocused) = gpu.apply_lens_bokeh(&gpu_out, subj_mask, bokeh) {
-                        gpu_out = defocused;
-                    }
-                }
-            }
-
-            // Execute native Metal GPU Procedural HDR FX Emitters (with optional CoTracker3 `.track.json` nozzle binding!)
+            // Prepare optional CoTracker3 nozzle-bound FX emitters, velocity motion blur & transition
             let local_frame_idx = (local_t * fps).round() as usize;
-            for em in &clip.vfx_dag.fx_emitters {
-                if em.enabled {
+            let bound_emitters: Vec<lumencut_scene::FxEmitterEffect> = clip
+                .vfx_dag
+                .fx_emitters
+                .iter()
+                .filter(|em| em.enabled)
+                .map(|em| {
                     let mut em_bound = em.clone();
                     if let Some(tp) = &em.track_path {
                         if !track_json_cache.contains_key(tp) && Path::new(tp).exists() {
@@ -417,13 +381,53 @@ pub fn render_timeline_to_mp4(
                             }
                         }
                     }
-                    if let Ok(emitted) = gpu.apply_fx_emitter(&gpu_out, &em_bound, local_t, false) {
-                        gpu_out = emitted;
+                    em_bound
+                })
+                .collect();
+
+            let motion_blur_cfg = clip.time_remap.as_ref().and_then(|remap| {
+                if remap.enabled {
+                    let vel = remap.velocity_at(local_t);
+                    if vel > 1.5 {
+                        let mb_strength = (((vel - 1.5) / 2.5).clamp(0.0, 1.0)) * remap.motion_blur_strength;
+                        return Some((mb_strength, [0.8, 0.2], 0.65));
                     }
                 }
-            }
+                None
+            });
 
-            // Execute native Metal GPU Planar Surface Replacement (`planar_warp.wgsl`)
+            let transition_cfg = clip.transition_in.as_ref().and_then(|tr| {
+                if local_t < tr.duration_s && tr.duration_s > 0.02 {
+                    prev_clip_tail.as_ref().map(|prev_img| {
+                        let p = (local_t / tr.duration_s).clamp(0.0, 1.0) as f32;
+                        (prev_img, tr.kind, p, 1.0f32)
+                    })
+                } else {
+                    None
+                }
+            });
+
+            // Execute ENTIRE pooled Metal GPU pipeline in ONE command encoder (1 upload, 0 intermediate readbacks, 1 RGBA8 readback)
+            let t_gpu = Instant::now();
+            let mut gpu_out = gpu.render_timeline_frame_chained(&TimelineGpuFrameParams {
+                src_rgba: &transformed,
+                prev_raw_rgba: prev_for_denoise,
+                temporal_denoise_strength: clip.vfx_dag.temporal_denoise_strength,
+                normal_depth_rgba: normal_map,
+                mask_rgba: subj_mask,
+                color_dag: &clip.color_dag,
+                neural_look: None,
+                lights: &clip.vfx_dag.relight_lights,
+                vfx: &clip.vfx_dag.shader_fx,
+                bokeh: clip.vfx_dag.lens_bokeh.as_ref(),
+                fx_emitters: &bound_emitters,
+                local_t,
+                motion_blur: motion_blur_cfg,
+                transition: transition_cfg,
+                frame_seed: frame_idx as f32,
+            })?;
+
+            // Optional Planar Surface Replacement (`planar_warp.wgsl`) when active
             for pl in &clip.vfx_dag.planar_overlays {
                 if !pl.enabled {
                     continue;
@@ -458,33 +462,12 @@ pub fn render_timeline_to_mp4(
                     }
                 }
             }
-
-            // Execute native Metal GPU Speed-Ramp Velocity Motion Blur (`motion_blur.wgsl`) when speed > 1.5x
-            if let Some(remap) = &clip.time_remap {
-                if remap.enabled {
-                    let vel = remap.velocity_at(local_t);
-                    if vel > 1.5 {
-                        let mb_strength = (((vel - 1.5) / 2.5).clamp(0.0, 1.0)) * remap.motion_blur_strength;
-                        if let Ok(blurred) = gpu.apply_motion_blur(&gpu_out, mb_strength, [0.8, 0.2], 0.65) {
-                            gpu_out = blurred;
-                        }
-                    }
-                }
-            }
-
-            // Execute native Metal GPU transition shader if entering clip with `transition_in`
-            if let Some(tr) = &clip.transition_in {
-                if local_t < tr.duration_s && tr.duration_s > 0.02 {
-                    if let Some(prev_img) = &prev_clip_tail {
-                        let p = (local_t / tr.duration_s).clamp(0.0, 1.0) as f32;
-                        if let Ok(blended) = gpu.blend_transition(prev_img, &gpu_out, tr.kind, p, 1.0) {
-                            gpu_out = blended;
-                        }
-                    }
-                }
-            }
-
             timings.gpu_wgsl_ms += t_gpu.elapsed().as_secs_f64() * 1000.0;
+            prev_raw_frame = if clip.vfx_dag.temporal_denoise_strength > 0.01 {
+                Some(transformed)
+            } else {
+                None
+            };
 
             // Composite OpenType Kinetic Captions, Tilted Pills, SVGs & Cutout Stickers (front OR behind subject)
             if !clip.vfx_dag.graphic_layers.is_empty() {

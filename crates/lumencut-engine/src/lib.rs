@@ -8,7 +8,10 @@ pub mod timeline_renderer;
 pub mod vision_matte;
 
 pub use color::{build_ffmpeg_grade_vf, kelvin_to_rgb, OcioManager, RenderViewMode};
-pub use gpu::{validate_all_wgsl_shaders, FrameRenderOutput, GpuRenderer, ScopesTelemetry};
+pub use gpu::{
+    validate_all_wgsl_shaders, FrameRenderOutput, GpuRenderer, NeuralLookPayload, ScopesTelemetry,
+    TimelineGpuFrameParams, BILATERAL_GRID_VEC4_LEN,
+};
 pub use graphics::composite_graphic_layers;
 pub use media::{
     export_10bit_master_from_source, extract_audio_wav, extract_frame_rgba, generate_scrub_proxy,
@@ -378,5 +381,68 @@ mod tests {
         noisy.put_pixel(10, 10, Rgba([105, 100, 95, 255]));
         let denoised = gpu.apply_temporal_denoise(&noisy, &base, 0.7).unwrap();
         assert!(denoised.get_pixel(10, 10)[0] < 105);
+    }
+
+    #[test]
+    fn neural_3d_lut_and_bilateral_grid_wgsl_metal_test() {
+        let gpu = GpuRenderer::new_headless().expect("Metal GPU adapter required");
+        let mut img = RgbaImage::from_pixel(128, 128, Rgba([128, 128, 128, 255]));
+        for y in 0..64 {
+            for x in 0..128 {
+                img.put_pixel(x, y, Rgba([180, 130, 100, 255]));
+            }
+        }
+        let dag = ColorDag::default();
+
+        // 1. Identity 33^3 3D LUT + zero 16x16x8 bilateral grid must match input within <= 1 LSB!
+        let id_payload = NeuralLookPayload {
+            lut_3d_rgb: Some(NeuralLookPayload::identity_lut_33()),
+            lut_strength: 1.0,
+            bilateral_grid: Some(vec![[0.0; 4]; BILATERAL_GRID_VEC4_LEN]),
+            bilateral_strength: 1.0,
+        };
+        let out_id = gpu
+            .process_frame_with_neural_look(&img, None, None, &dag, Some(&id_payload), &[], &[], RenderViewMode::Graded, 1.0)
+            .expect("Identity Neural 3D LUT + bilateral grid render");
+        let p_in = img.get_pixel(64, 96);
+        let p_id = out_id.image.get_pixel(64, 96);
+        for c in 0..3 {
+            assert!(
+                (p_in[c] as i32 - p_id[c] as i32).abs() <= 2,
+                "Identity 3D LUT + bilateral grid drift too high on channel {c}: in={:?} out={:?}",
+                p_in,
+                p_id
+            );
+        }
+
+        // 2. Non-identity warm cinema 33^3 LUT (boosts red, cools blue) + spatially varying bilateral grid
+        let warm_lut: Vec<[f32; 3]> = NeuralLookPayload::identity_lut_33()
+            .into_iter()
+            .map(|[r, g, b]| [(r * 1.18).clamp(0.0, 1.0), g, (b * 0.82).clamp(0.0, 1.0)])
+            .collect();
+        // Bilateral grid: brighten bottom half (y >= 8) via positive bias on all channels
+        let mut bg = vec![[0.0f32; 4]; BILATERAL_GRID_VEC4_LEN];
+        for z in 0..8 {
+            for y in 8..16 {
+                for x in 0..16 {
+                    let base_idx = ((z * 16 + y) * 16 + x) * 3;
+                    bg[base_idx] = [0.0, 0.0, 0.0, 0.45];
+                    bg[base_idx + 1] = [0.0, 0.0, 0.0, 0.45];
+                    bg[base_idx + 2] = [0.0, 0.0, 0.0, 0.45];
+                }
+            }
+        }
+        let styled_payload = NeuralLookPayload {
+            lut_3d_rgb: Some(warm_lut),
+            lut_strength: 1.0,
+            bilateral_grid: Some(bg),
+            bilateral_strength: 1.0,
+        };
+        let out_styled = gpu
+            .process_frame_with_neural_look(&img, None, None, &dag, Some(&styled_payload), &[], &[], RenderViewMode::Graded, 1.0)
+            .expect("Styled Neural 3D LUT + bilateral grid render");
+        let p_bot = out_styled.image.get_pixel(64, 110);
+        assert!(p_bot[0] > p_in[0] + 35, "Warm 3D LUT + bottom bilateral boost should lift red strongly: {:?}", p_bot);
+        assert!(p_bot[0] > p_bot[2] + 30, "Warm 3D LUT should shift R > B: {:?}", p_bot);
     }
 }

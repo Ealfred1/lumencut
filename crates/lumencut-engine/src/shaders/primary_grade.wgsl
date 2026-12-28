@@ -11,16 +11,19 @@ struct GradeUniforms {
     pw_geom: vec4<f32>,         // x=cx, y=cy, z=rx, w=ry
     pw_opts: vec4<f32>,         // x=enabled, y=shape (0=ellipse,1=linear), z=feather, w=invert (and rot packed via sin/cos below)
     pw_rot: vec4<f32>,          // x=cos(rot), y=sin(rot), z=0, w=0
-    // Micro-grading HSL Qualifier
+    // Micro-grading HSL Qualifier + Neural Foundry Model 1 Controls
     hsl_hue: vec4<f32>,         // x=enabled, y=hue_center_deg, z=hue_width_deg, w=softness
     hsl_sat_luma: vec4<f32>,    // x=sat_min, y=sat_max, z=luma_min, w=luma_max
-    hsl_opts: vec4<f32>,        // x=invert, y=0, z=0, w=0
+    hsl_opts: vec4<f32>,        // x=invert, y=neural_lut_strength, z=bilateral_strength, w=lut_dim_f32 (33.0)
 };
 
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 @group(0) @binding(1) var mask_tex: texture_2d<f32>;
 @group(0) @binding(2) var out_tex: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(3) var<uniform> u: GradeUniforms;
+@group(0) @binding(4) var neural_lut_3d: texture_3d<f32>;
+@group(0) @binding(5) var neural_sampler: sampler;
+@group(0) @binding(6) var<storage, read> bilateral_grid: array<vec4<f32>>;
 
 fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
@@ -120,6 +123,64 @@ fn eval_hsl_qualifier(rgb: vec3<f32>) -> f32 {
     return select(m, 1.0 - m, u.hsl_opts.x > 0.5);
 }
 
+fn eval_neural_3d_lut(c: vec3<f32>) -> vec3<f32> {
+    let dim = max(u.hsl_opts.w, 2.0);
+    let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    // Half-texel aligned coordinates match PyTorch F.grid_sample(align_corners=True)
+    let lut_uvw = (clamped * (dim - 1.0) + vec3<f32>(0.5)) / dim;
+    return textureSampleLevel(neural_lut_3d, neural_sampler, lut_uvw, 0.0).rgb;
+}
+
+fn load_bg_row(x: u32, y: u32, z: u32, row: u32) -> vec4<f32> {
+    let idx = ((z * 16u + y) * 16u + x) * 3u + row;
+    return bilateral_grid[idx];
+}
+
+fn eval_bilateral_grid_3d(uv: vec2<f32>, c: vec3<f32>) -> vec3<f32> {
+    let gx = clamp(uv.x, 0.0, 1.0) * 15.0;
+    let gy = clamp(uv.y, 0.0, 1.0) * 15.0;
+    let gz = clamp(luma_709(c), 0.0, 1.0) * 7.0;
+
+    let x0 = u32(floor(gx));
+    let y0 = u32(floor(gy));
+    let z0 = u32(floor(gz));
+    let x1 = min(x0 + 1u, 15u);
+    let y1 = min(y0 + 1u, 15u);
+    let z1 = min(z0 + 1u, 7u);
+
+    let fx = gx - f32(x0);
+    let fy = gy - f32(y0);
+    let fz = gz - f32(z0);
+
+    var r0 = vec4<f32>(0.0);
+    var r1 = vec4<f32>(0.0);
+    var r2 = vec4<f32>(0.0);
+
+    for (var dz: u32 = 0u; dz < 2u; dz = dz + 1u) {
+        let wz = select(1.0 - fz, fz, dz == 1u);
+        let zz = select(z0, z1, dz == 1u);
+        for (var dy: u32 = 0u; dy < 2u; dy = dy + 1u) {
+            let wy = select(1.0 - fy, fy, dy == 1u);
+            let yy = select(y0, y1, dy == 1u);
+            for (var dx: u32 = 0u; dx < 2u; dx = dx + 1u) {
+                let wx = select(1.0 - fx, fx, dx == 1u);
+                let xx = select(x0, x1, dx == 1u);
+                let w = wx * wy * wz;
+                r0 = r0 + w * load_bg_row(xx, yy, zz, 0u);
+                r1 = r1 + w * load_bg_row(xx, yy, zz, 1u);
+                r2 = r2 + w * load_bg_row(xx, yy, zz, 2u);
+            }
+        }
+    }
+
+    let ar = 0.75 * tanh(r0.xyz);
+    let ag = 0.75 * tanh(r1.xyz);
+    let ab = 0.75 * tanh(r2.xyz);
+    let bias = 0.35 * tanh(vec3<f32>(r0.w, r1.w, r2.w));
+    let res = vec3<f32>(dot(ar, c), dot(ag, c), dot(ab, c)) + bias;
+    return clamp(c + res, vec3<f32>(0.0), vec3<f32>(1.5));
+}
+
 @compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dims = textureDimensions(src_tex);
@@ -198,6 +259,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // 8. Cinema highlight roll-off shoulder
     log_c = soft_highlight_rolloff(max(log_c, vec3<f32>(0.0)), u.wb_rolloff.z);
+
+    // 9. Optional Neural Foundry Model 1 Fused 33^3 3D LUT + 16x16x8 3D Bilateral Grid
+    if (u.hsl_opts.y > 0.001) {
+        let lut_rgb = eval_neural_3d_lut(log_c);
+        log_c = mix(log_c, lut_rgb, clamp(u.hsl_opts.y, 0.0, 1.0));
+    }
+    if (u.hsl_opts.z > 0.001) {
+        let bg_rgb = eval_bilateral_grid_3d(uv, log_c);
+        log_c = mix(log_c, bg_rgb, clamp(u.hsl_opts.z, 0.0, 1.0));
+    }
 
     let final_rgb = mix(raw_px.rgb, clamp(log_c, vec3<f32>(0.0), vec3<f32>(1.5)), sel);
     textureStore(out_tex, coord, vec4<f32>(final_rgb, raw_px.a));
