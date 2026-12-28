@@ -9,8 +9,8 @@ pub mod vision_matte;
 
 pub use color::{build_ffmpeg_grade_vf, kelvin_to_rgb, OcioManager, RenderViewMode};
 pub use gpu::{
-    validate_all_wgsl_shaders, FrameRenderOutput, GpuRenderer, NeuralLookPayload, ScopesTelemetry,
-    TimelineGpuFrameParams, BILATERAL_GRID_VEC4_LEN,
+    validate_all_wgsl_shaders, FrameRenderOutput, GpuRenderer, GuideNetWeights, NeuralLookPayload,
+    ScopesTelemetry, TimelineGpuFrameParams, BILATERAL_GRID_VEC4_LEN,
 };
 pub use graphics::composite_graphic_layers;
 pub use media::{
@@ -400,6 +400,7 @@ mod tests {
             lut_strength: 1.0,
             bilateral_grid: Some(vec![[0.0; 4]; BILATERAL_GRID_VEC4_LEN]),
             bilateral_strength: 1.0,
+            guide_net: None,
         };
         let out_id = gpu
             .process_frame_with_neural_look(&img, None, None, &dag, Some(&id_payload), &[], &[], RenderViewMode::Graded, 1.0)
@@ -437,6 +438,7 @@ mod tests {
             lut_strength: 1.0,
             bilateral_grid: Some(bg),
             bilateral_strength: 1.0,
+            guide_net: None,
         };
         let out_styled = gpu
             .process_frame_with_neural_look(&img, None, None, &dag, Some(&styled_payload), &[], &[], RenderViewMode::Graded, 1.0)

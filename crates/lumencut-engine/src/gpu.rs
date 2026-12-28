@@ -27,6 +27,15 @@ pub const HDR_TO_RGBA8_WGSL: &str = include_str!("shaders/hdr_to_rgba8.wgsl");
 
 pub const NEURAL_LUT_DIM: u32 = 33;
 pub const BILATERAL_GRID_VEC4_LEN: usize = 16 * 16 * 8 * 3; // 6,144 vec4<f32> = 12 affine channels
+pub const BILATERAL_BUF_VEC4_LEN: usize = BILATERAL_GRID_VEC4_LEN + 22; // +16 (w1,b1) +4 (w2) +2 (cfg: [enable, b2, 0, 0])
+
+/// Optional learned 2-layer 1x1 Conv guide_net (`3->16->1` SiLU+Sigmoid) from Model 1 Run 3.
+#[derive(Debug, Clone)]
+pub struct GuideNetWeights {
+    pub w1_b1: [[f32; 4]; 16], // [w1_r, w1_g, w1_b, b1] for each of 16 hidden units
+    pub w2: [f32; 16],
+    pub b2: f32,
+}
 
 /// Payload produced by LumenCut Neural Foundry Model 1 (`LumenCutKeyframeNet` CoreML FP16 on M1 ANE):
 /// - `lut_3d_rgb`: fused `33x33x33` RGB 3D LUT in `[b][g][r]` (`z=b, y=g, x=r`, len = `35,937`).
@@ -37,6 +46,7 @@ pub struct NeuralLookPayload {
     pub lut_strength: f32,
     pub bilateral_grid: Option<Vec<[f32; 4]>>,
     pub bilateral_strength: f32,
+    pub guide_net: Option<GuideNetWeights>,
 }
 
 impl NeuralLookPayload {
@@ -46,7 +56,83 @@ impl NeuralLookPayload {
             lut_strength: 0.0,
             bilateral_grid: None,
             bilateral_strength: 0.0,
+            guide_net: None,
         }
+    }
+
+    /// Fuse K=12 basis 3D LUTs (`identity_lut[3,33,33,33]` + `basis_delta[K,3,33,33,33]` in PyTorch `(C,R,G,B)` layout)
+    /// using CoreML ANE weights `lut_w[K]`, transposed into WebGPU `texture_3d<f32>` `(B,G,R)` order!
+    pub fn fuse_basis_luts_from_pytorch_layout(
+        identity_crgb: &[f32],
+        basis_delta_kcrgb: &[f32],
+        lut_w: &[f32],
+    ) -> Result<Vec<[f32; 3]>> {
+        let d = NEURAL_LUT_DIM as usize;
+        let stride_c = d * d * d;
+        let stride_k = 3 * stride_c;
+        if identity_crgb.len() != stride_k {
+            return Err(anyhow!("identity_lut len {} != {}", identity_crgb.len(), stride_k));
+        }
+        if basis_delta_kcrgb.len() != lut_w.len() * stride_k {
+            return Err(anyhow!("basis_delta len mismatch for K={}", lut_w.len()));
+        }
+        let mut out = vec![[0.0f32; 3]; stride_c];
+        for b in 0..d {
+            for g in 0..d {
+                for r in 0..d {
+                    let pt_rgb_idx = (r * d + g) * d + b;
+                    let mut rgb = [0.0f32; 3];
+                    for c in 0..3 {
+                        let base = identity_crgb[c * stride_c + pt_rgb_idx];
+                        let mut delta = 0.0f32;
+                        for (k, &w) in lut_w.iter().enumerate() {
+                            delta += w * basis_delta_kcrgb[k * stride_k + c * stride_c + pt_rgb_idx];
+                        }
+                        rgb[c] = (base + delta).clamp(0.0, 1.25);
+                    }
+                    out[(b * d + g) * d + r] = rgb;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Repack PyTorch/CoreML `grid_3d` `[12, 8, 16, 16]` (`C, D, H, W`) into WGSL `bilateral_grid[6144]` (`((z*16+y)*16+x)*3 + row`).
+    pub fn pack_bilateral_grid_from_cdhw(grid_cdhw: &[f32]) -> Result<Vec<[f32; 4]>> {
+        let expected = 12 * 8 * 16 * 16;
+        if grid_cdhw.len() != expected {
+            return Err(anyhow!("grid_3d len {} != {}", grid_cdhw.len(), expected));
+        }
+        let mut out = vec![[0.0f32; 4]; BILATERAL_GRID_VEC4_LEN];
+        let c_stride = 8 * 16 * 16;
+        let z_stride = 16 * 16;
+        for z in 0..8 {
+            for y in 0..16 {
+                for x in 0..16 {
+                    let p = z * z_stride + y * 16 + x;
+                    let dst = ((z * 16 + y) * 16 + x) * 3;
+                    out[dst] = [
+                        grid_cdhw[0 * c_stride + p],
+                        grid_cdhw[1 * c_stride + p],
+                        grid_cdhw[2 * c_stride + p],
+                        grid_cdhw[9 * c_stride + p],
+                    ];
+                    out[dst + 1] = [
+                        grid_cdhw[3 * c_stride + p],
+                        grid_cdhw[4 * c_stride + p],
+                        grid_cdhw[5 * c_stride + p],
+                        grid_cdhw[10 * c_stride + p],
+                    ];
+                    out[dst + 2] = [
+                        grid_cdhw[6 * c_stride + p],
+                        grid_cdhw[7 * c_stride + p],
+                        grid_cdhw[8 * c_stride + p],
+                        grid_cdhw[11 * c_stride + p],
+                    ];
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Build a `33x33x33` identity RGB LUT (`z=b, y=g, x=r`).
@@ -350,8 +436,8 @@ impl GpuRenderer {
             ..Default::default()
         });
 
-        // Persistent 16x16x8 3D Bilateral Grid storage buffer initialized to exact identity (all zeros)
-        let zero_grid = vec![[0.0f32; 4]; BILATERAL_GRID_VEC4_LEN];
+        // Persistent 16x16x8 3D Bilateral Grid + 22-vec4 guide_net tail initialized to exact identity (all zeros)
+        let zero_grid = vec![[0.0f32; 4]; BILATERAL_BUF_VEC4_LEN];
         let bilateral_grid_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("bilateral_grid_buf"),
             contents: bytemuck::cast_slice(&zero_grid),
@@ -426,8 +512,24 @@ impl GpuRenderer {
                     grid.len()
                 ));
             }
+            let mut full_buf = vec![[0.0f32; 4]; BILATERAL_BUF_VEC4_LEN];
+            full_buf[..BILATERAL_GRID_VEC4_LEN].copy_from_slice(grid);
+            if let Some(gn) = &payload.guide_net {
+                for i in 0..16 {
+                    full_buf[6144 + i] = gn.w1_b1[i];
+                }
+                for g in 0..4 {
+                    full_buf[6160 + g] = [
+                        gn.w2[g * 4],
+                        gn.w2[g * 4 + 1],
+                        gn.w2[g * 4 + 2],
+                        gn.w2[g * 4 + 3],
+                    ];
+                }
+                full_buf[6165] = [1.0, gn.b2, 0.0, 0.0];
+            }
             self.queue
-                .write_buffer(&self.bilateral_grid_buf, 0, bytemuck::cast_slice(grid));
+                .write_buffer(&self.bilateral_grid_buf, 0, bytemuck::cast_slice(&full_buf));
         }
         Ok(())
     }

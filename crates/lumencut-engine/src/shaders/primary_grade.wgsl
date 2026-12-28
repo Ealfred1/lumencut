@@ -136,10 +136,28 @@ fn load_bg_row(x: u32, y: u32, z: u32, row: u32) -> vec4<f32> {
     return bilateral_grid[idx];
 }
 
-fn eval_bilateral_grid_3d(uv: vec2<f32>, c: vec3<f32>) -> vec3<f32> {
-    let gx = clamp(uv.x, 0.0, 1.0) * 15.0;
-    let gy = clamp(uv.y, 0.0, 1.0) * 15.0;
-    let gz = clamp(luma_709(c), 0.0, 1.0) * 7.0;
+fn eval_guide_z(c: vec3<f32>) -> f32 {
+    // Optional 2-layer learned 1x1 Conv guide_net packed at bilateral_grid[6144..6165] (flag at [6165].x > 0.5)
+    let cfg = bilateral_grid[6165u];
+    if (cfg.x < 0.5) {
+        return clamp(luma_709(c), 0.0, 1.0);
+    }
+    var acc = cfg.y; // b2 scalar
+    for (var i: u32 = 0u; i < 16u; i = i + 1u) {
+        let w1b1 = bilateral_grid[6144u + i];
+        let h = dot(w1b1.xyz, c) + w1b1.w;
+        let silu_h = h / (1.0 + exp(-h));
+        let w2_pack = bilateral_grid[6160u + (i / 4u)];
+        let w2_val = w2_pack[i % 4u];
+        acc = acc + silu_h * w2_val;
+    }
+    return clamp(1.0 / (1.0 + exp(-acc)), 0.0, 1.0);
+}
+
+fn eval_bilateral_grid_3d(uv_corner: vec2<f32>, c: vec3<f32>) -> vec3<f32> {
+    let gx = clamp(uv_corner.x, 0.0, 1.0) * 15.0;
+    let gy = clamp(uv_corner.y, 0.0, 1.0) * 15.0;
+    let gz = eval_guide_z(c) * 7.0;
 
     let x0 = u32(floor(gx));
     let y0 = u32(floor(gy));
@@ -266,7 +284,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         log_c = mix(log_c, lut_rgb, clamp(u.hsl_opts.y, 0.0, 1.0));
     }
     if (u.hsl_opts.z > 0.001) {
-        let bg_rgb = eval_bilateral_grid_3d(uv, log_c);
+        let uv_corner = vec2<f32>(
+            f32(gid.x) / max(f32(dims.x - 1u), 1.0),
+            f32(gid.y) / max(f32(dims.y - 1u), 1.0)
+        );
+        let bg_rgb = eval_bilateral_grid_3d(uv_corner, log_c);
         log_c = mix(log_c, bg_rgb, clamp(u.hsl_opts.z, 0.0, 1.0));
     }
 
