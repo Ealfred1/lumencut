@@ -18,6 +18,7 @@ pub use qc::{run_qc_gate, QcCheck, QcReport, QcSeverity};
 pub use stabilize::{analyze_and_stabilize_clip, StabilizationReport};
 pub use timeline_renderer::{
     apply_transform_2d, render_timeline_to_mp4, TimelineExportOptions, TimelineRenderStats,
+    TimelineStageTimings,
 };
 pub use vision_matte::{
     ensure_vision_matte_binary, generate_image_person_mask, generate_video_person_mask,

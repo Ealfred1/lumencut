@@ -2486,6 +2486,7 @@ impl McpServer {
                 "frames": stats.total_frames,
                 "encoder": stats.encoder_used,
                 "audio_gain_applied_db": stats.audio_gain_applied_db,
+                "stage_timings": stats.stage_timings,
                 "qc": qc
             }),
             None,

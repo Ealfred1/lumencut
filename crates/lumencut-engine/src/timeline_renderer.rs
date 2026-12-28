@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub struct TimelineExportOptions {
@@ -36,6 +37,18 @@ impl TimelineExportOptions {
     }
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct TimelineStageTimings {
+    pub audio_dsp_ms: f64,
+    pub decode_ms: f64,
+    pub transform_ms: f64,
+    pub mask_ms: f64,
+    pub gpu_wgsl_ms: f64,
+    pub graphics_ms: f64,
+    pub encode_ms: f64,
+    pub total_ms: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct TimelineRenderStats {
     pub output_path: PathBuf,
@@ -46,6 +59,7 @@ pub struct TimelineRenderStats {
     pub fps: f64,
     pub audio_gain_applied_db: f64,
     pub encoder_used: String,
+    pub stage_timings: TimelineStageTimings,
 }
 
 struct ClipDecoder {
@@ -159,6 +173,9 @@ pub fn render_timeline_to_mp4(
         return Err(anyhow!("No enabled video clips on timeline"));
     }
 
+    let t_total_start = Instant::now();
+    let mut timings = TimelineStageTimings::default();
+
     // 1. Render 32-bit float mixed & spectrally ducked audio stem WAV first
     let work_dir = output_mp4
         .parent()
@@ -169,7 +186,9 @@ pub fn render_timeline_to_mp4(
         ".lumencut_mix_{}.wav",
         uuid::Uuid::new_v4().to_string().split('-').next().unwrap_or("a")
     ));
+    let t_audio = Instant::now();
     let (has_audio_mix, gain_applied_db) = render_audio_master_wav(project, total_dur, &mix_wav)?;
+    timings.audio_dsp_ms = t_audio.elapsed().as_secs_f64() * 1000.0;
 
     // 2. Spawn hardware-accelerated FFmpeg encoder consuming raw RGBA frames on stdin
     let (mut encoder, encoder_used) = spawn_video_encoder(
@@ -260,17 +279,22 @@ pub fn render_timeline_to_mp4(
                 }
             }
 
+            let t_dec = Instant::now();
             let raw_frame = if let Some((_, dec)) = &mut active_decoder {
                 dec.next_frame()
             } else {
                 RgbaImage::from_pixel(w, h, Rgba([22, 24, 28, 255]))
             };
+            timings.decode_ms += t_dec.elapsed().as_secs_f64() * 1000.0;
 
             // Apply keyframed/spring 2D transform (scale punch-ins, pans, rotation)
+            let t_xform = Instant::now();
             let xform = clip.animated_transform.sample(local_t, &clip.transform);
             let mut transformed = apply_transform_2d(&raw_frame, &xform);
+            timings.transform_ms += t_xform.elapsed().as_secs_f64() * 1000.0;
 
             // Optional Pre-ACES Temporal Bilateral Denoise (`temporal_denoise.wgsl`)
+            let t_pre_gpu = Instant::now();
             if clip.vfx_dag.temporal_denoise_strength > 0.01 {
                 if let Some(prev_f) = &prev_raw_frame {
                     if last_clip_id.as_deref() == Some(clip.id.as_str()) {
@@ -290,8 +314,10 @@ pub fn render_timeline_to_mp4(
                     }
                 }
             }
+            timings.gpu_wgsl_ms += t_pre_gpu.elapsed().as_secs_f64() * 1000.0;
 
             // Load per-frame moving video mask OR static PNG mask, transformed identically to video frame!
+            let t_mask = Instant::now();
             let dynamic_mask_frame: Option<RgbaImage> = if let Some((_, mdec)) = &mut active_mask_decoder {
                 let raw_m = mdec.next_frame();
                 Some(apply_transform_2d(&raw_m, &xform))
@@ -317,6 +343,7 @@ pub fn render_timeline_to_mp4(
                     .and_then(|k| mask_cache.get(k))
                     .map(|m| apply_transform_2d(m, &xform))
             };
+            timings.mask_ms += t_mask.elapsed().as_secs_f64() * 1000.0;
             if let Some(np) = &clip.vfx_dag.depth_normal_cache_id {
                 if !normal_cache.contains_key(np) && Path::new(np).exists() {
                     if let Ok(img) = image::open(np) {
@@ -335,6 +362,7 @@ pub fn render_timeline_to_mp4(
                 .and_then(|k| normal_cache.get(k));
 
             // Execute full multi-node Metal GPU pipeline (Micro-Grade -> Tier-1 Relight -> CAS Sharpen -> VFX)
+            let t_gpu = Instant::now();
             let mut gpu_out = gpu
                 .process_frame(
                     &transformed,
@@ -456,9 +484,13 @@ pub fn render_timeline_to_mp4(
                 }
             }
 
+            timings.gpu_wgsl_ms += t_gpu.elapsed().as_secs_f64() * 1000.0;
+
             // Composite OpenType Kinetic Captions, Tilted Pills, SVGs & Cutout Stickers (front OR behind subject)
             if !clip.vfx_dag.graphic_layers.is_empty() {
+                let t_gfx = Instant::now();
                 composite_graphic_layers(&mut gpu_out, subj_mask, &clip.vfx_dag.graphic_layers, t_s)?;
+                timings.graphics_ms += t_gfx.elapsed().as_secs_f64() * 1000.0;
             }
 
             // Remember tail frame of this clip for next clip's GPU transition
@@ -479,18 +511,24 @@ pub fn render_timeline_to_mp4(
             frame_rgba = image::imageops::resize(&frame_rgba, w, h, image::imageops::FilterType::Triangle);
         }
 
+        let t_enc = Instant::now();
         enc_stdin
             .write_all(frame_rgba.as_raw())
             .context("Failed writing rendered GPU frame to encoder pipe")?;
+        timings.encode_ms += t_enc.elapsed().as_secs_f64() * 1000.0;
     }
 
+    let t_enc_flush = Instant::now();
     drop(enc_stdin);
     let status = encoder.wait()?;
+    timings.encode_ms += t_enc_flush.elapsed().as_secs_f64() * 1000.0;
     let _ = std::fs::remove_file(&mix_wav);
 
     if !status.success() {
         return Err(anyhow!("Video encoder exited with error status: {status}"));
     }
+
+    timings.total_ms = t_total_start.elapsed().as_secs_f64() * 1000.0;
 
     Ok(TimelineRenderStats {
         output_path: output_mp4.to_path_buf(),
@@ -501,6 +539,7 @@ pub fn render_timeline_to_mp4(
         fps,
         audio_gain_applied_db: gain_applied_db,
         encoder_used,
+        stage_timings: timings,
     })
 }
 
