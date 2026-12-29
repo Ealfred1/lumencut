@@ -47,17 +47,42 @@ def _probe_duration(video_path: str) -> float:
         return 1.5
 
 
-def _measure_seam_deltas(src_video: str, gen_video: str, in_s: float, out_s: float) -> dict:
+def _build_exclude_mask(h: int, w: int, mask_spec: dict | None) -> np.ndarray:
+    """Boolean mask of pixels OUTSIDE the inserted object bbox (True = background to match)."""
+    bg = np.ones((h, w), dtype=bool)
+    if not mask_spec:
+        return bg
+    bbox = mask_spec.get("bbox_norm")
+    if not bbox or len(bbox) < 4:
+        return bg
+    bx, by, bw, bh = [float(v) for v in bbox[:4]]
+    x0 = max(0, int((bx - 0.03) * w))
+    y0 = max(0, int((by - 0.03) * h))
+    x1 = min(w, int((bx + bw + 0.03) * w))
+    y1 = min(h, int((by + bh + 0.03) * h))
+    bg[y0:y1, x0:x1] = False
+    return bg if bg.any() else np.ones((h, w), dtype=bool)
+
+
+def _measure_seam_deltas(
+    src_video: str,
+    gen_video: str,
+    in_s: float,
+    out_s: float,
+    mask_spec: dict | None = None,
+) -> dict:
     gen_dur = _probe_duration(gen_video)
     ref_in = _extract_frame_rgb(src_video, max(0.0, in_s - 0.04))
     gen_in = _extract_frame_rgb(gen_video, 0.02)
     ref_out = _extract_frame_rgb(src_video, out_s + 0.04)
     gen_out = _extract_frame_rgb(gen_video, max(0.0, gen_dur - 0.06))
+    bg_mask = _build_exclude_mask(284, 160, mask_spec)
 
     def stats(a: np.ndarray | None) -> tuple[float, np.ndarray]:
         if a is None:
             return 0.5, np.array([0.5, 0.5, 0.5], dtype=np.float32)
-        rgb = a.mean(axis=(0, 1))
+        # Compute background color stats STRICTLY outside the inserted object mask!
+        rgb = a[bg_mask].mean(axis=0)
         luma = float(np.dot(rgb, np.array([0.2126, 0.7152, 0.0722])))
         return luma, rgb
 
@@ -86,33 +111,70 @@ def _measure_seam_deltas(src_video: str, gen_video: str, in_s: float, out_s: flo
 
 
 def _apply_boundary_harmonization(
+    source_video: str,
+    in_s: float,
+    dur_s: float,
     raw_mp4: Path,
     harmonized_mp4: Path,
     before_metrics: dict,
+    mask_spec: dict | None,
     target_w: int,
     target_h: int,
-    grain_sigma: float = 3.0,
+    grain_sigma: float = 2.0,
 ) -> None:
-    """Apply per-channel linear/gamma RGB + luma matching & subtle film grain to close splice seams."""
+    """Apply background-only RGB harmonization + feathered mask composite onto UNTOUCHED original 1080p source
+    so background, walls, and skin outside the inserted object have ZERO color jump across splice boundaries."""
     dr, dg, db = before_metrics["avg_rgb_shift"]
-    # Per-channel additive offset via lutrgb + gentle grain to match camera sensor texture
-    off_r = int(np.clip(round(dr * 255.0), -64, 64))
-    off_g = int(np.clip(round(dg * 255.0), -64, 64))
-    off_b = int(np.clip(round(db * 255.0), -64, 64))
-    vf = (
-        f"scale={target_w}:{target_h}:flags=lanczos,"
-        f"lutrgb=r='clip(val+{off_r},0,255)':g='clip(val+{off_g},0,255)':b='clip(val+{off_b},0,255)',"
-        f"noise=alls={grain_sigma:.1f}:allf=t"
-    )
-    subprocess.run(
-        [
-            "ffmpeg", "-y", "-v", "error", "-i", str(raw_mp4),
-            "-vf", vf,
-            "-c:v", "libx264", "-preset", "fast", "-crf", "16", "-pix_fmt", "yuv420p", "-an",
-            str(harmonized_mp4),
-        ],
-        check=True,
-    )
+    off_r = int(np.clip(round(dr * 255.0), -48, 48))
+    off_g = int(np.clip(round(dg * 255.0), -48, 48))
+    off_b = int(np.clip(round(db * 255.0), -48, 48))
+
+    bbox = (mask_spec or {}).get("bbox_norm")
+    if bbox and len(bbox) >= 4:
+        bx, by, bw, bh = [float(v) for v in bbox[:4]]
+        # Soft-feathered mask strictly around the inserted object region (with smooth 0.16s fade-in/out!)
+        x0 = max(0, int(round(bx * target_w)))
+        y0 = max(0, int(round(by * target_h)))
+        mw = max(16, int(round(bw * target_w)))
+        mh = max(16, int(round(bh * target_h)))
+        fade_out_t = max(0.2, dur_s - 0.16)
+        fc = (
+            f"[0:v]scale={target_w}:{target_h}:flags=lanczos[orig];"
+            f"[1:v]scale={target_w}:{target_h}:flags=lanczos,"
+            f"lutrgb=r='clip(val+{off_r},0,255)':g='clip(val+{off_g},0,255)':b='clip(val+{off_b},0,255)',"
+            f"noise=alls={grain_sigma:.1f}:allf=t,format=rgba[gen];"
+            f"color=c=black:s={target_w}x{target_h}:r=24:d={dur_s:.3f},"
+            f"drawbox=x={x0}:y={y0}:w={mw}:h={mh}:color=white@1.0:t=fill,"
+            f"boxblur=14:2,fade=t=in:st=0:d=0.16,fade=t=out:st={fade_out_t:.3f}:d=0.16,format=gray[msk];"
+            f"[gen][msk]alphamerge[fg];"
+            f"[orig][fg]overlay=0:0:shortest=1,format=yuv420p[out]"
+        )
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-ss", f"{in_s:.3f}", "-t", f"{dur_s:.3f}", "-i", source_video,
+                "-i", str(raw_mp4),
+                "-filter_complex", fc, "-map", "[out]",
+                "-c:v", "libx264", "-preset", "fast", "-crf", "16", "-pix_fmt", "yuv420p", "-an",
+                str(harmonized_mp4),
+            ],
+            check=True,
+        )
+    else:
+        vf = (
+            f"scale={target_w}:{target_h}:flags=lanczos,"
+            f"lutrgb=r='clip(val+{off_r},0,255)':g='clip(val+{off_g},0,255)':b='clip(val+{off_b},0,255)',"
+            f"noise=alls={grain_sigma:.1f}:allf=t"
+        )
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error", "-i", str(raw_mp4),
+                "-vf", vf,
+                "-c:v", "libx264", "-preset", "fast", "-crf", "16", "-pix_fmt", "yuv420p", "-an",
+                str(harmonized_mp4),
+            ],
+            check=True,
+        )
 
 
 def _probe_wh(video_path: str) -> tuple[int, int]:
@@ -259,10 +321,10 @@ def run_vace_insertion(
         else:
             raw_out_mp4.write_bytes(slice_mp4.read_bytes())
 
-    # 4. Measure BEFORE boundary deltas -> apply real boundary harmonization -> re-measure AFTER deltas!
-    seam_before = _measure_seam_deltas(source_video, str(raw_out_mp4), in_s, out_s)
-    _apply_boundary_harmonization(raw_out_mp4, out_mp4, seam_before, src_w, src_h, grain_sigma=3.0)
-    seam_after = _measure_seam_deltas(source_video, str(out_mp4), in_s, out_s)
+    # 4. Measure BEFORE background deltas (strictly outside mask!) -> apply feathered source-preserved harmonization -> re-measure AFTER!
+    seam_before = _measure_seam_deltas(source_video, str(raw_out_mp4), in_s, out_s, mask_spec=mask_spec)
+    _apply_boundary_harmonization(source_video, in_s, dur_s, raw_out_mp4, out_mp4, seam_before, mask_spec, src_w, src_h, grain_sigma=2.0)
+    seam_after = _measure_seam_deltas(source_video, str(out_mp4), in_s, out_s, mask_spec=mask_spec)
 
     job_record = {
         "job_id": job_id,
