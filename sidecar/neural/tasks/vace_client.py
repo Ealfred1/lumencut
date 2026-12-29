@@ -150,12 +150,14 @@ def run_vace_insertion(
     out_mp4 = wdir / f"{job_id}_inserted.mp4"
     src_w, src_h = _probe_wh(source_video)
 
-    # 1. Trim ONLY the interaction slice `[in_s, out_s]`
+    # 1. Trim ONLY the interaction slice `[in_s, out_s]` at VACE native 480p resolution (~350 KB upload!)
+    vace_w, vace_h = (480, 832) if src_h >= src_w else (832, 480)
     subprocess.run(
         [
             "ffmpeg", "-y", "-v", "error",
             "-ss", f"{in_s:.3f}", "-t", f"{dur_s:.3f}", "-i", source_video,
-            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16", "-pix_fmt", "yuv420p", "-an",
+            "-vf", f"scale={vace_w}:{vace_h}:flags=lanczos",
+            "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p", "-an",
             str(slice_mp4),
         ],
         check=True,
@@ -193,7 +195,7 @@ def run_vace_insertion(
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=45) as resp:
+            with urllib.request.urlopen(req, timeout=120) as resp:
                 remote_telemetry["submit_http_status"] = resp.status
                 submit_res = json.loads(resp.read().decode("utf-8"))
             remote_jid = submit_res.get("job_id", job_id)
@@ -209,6 +211,10 @@ def run_vace_insertion(
                         "poll_count": polls,
                         "client_roundtrip_s": round(time.time() - t_req, 2),
                         "gpu_model": jstat.get("gpu_model"),
+                        "vram_residency_mode": jstat.get("vram_residency_mode"),
+                        "reactive_gray_fill": jstat.get("reactive_gray_fill"),
+                        "per_frame_tracked_mask": jstat.get("per_frame_tracked_mask"),
+                        "mask_white_pct": jstat.get("mask_white_pct"),
                         "resolution": jstat.get("resolution"),
                         "num_frames": jstat.get("num_frames"),
                         "steps": jstat.get("steps"),
