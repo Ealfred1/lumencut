@@ -201,5 +201,74 @@ mod tests {
                 );
             }
         }
+
+        // Micro-check 1: dry_wet_mix < 1.0 preserves exact 0-sample lag alignment (no 30ms comb-filter echo!)
+        let sr = 48_000u32;
+        let n = sr as usize;
+        let mut dry = vec![0.0f32; n];
+        for i in 12_000..36_000 {
+            let t = i as f32 / sr as f32;
+            dry[i] = 0.40 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                + 0.20 * (2.0 * std::f32::consts::PI * 880.0 * t).sin();
+        }
+        let mut blended = dry.clone();
+        let blend_cfg = VoiceIsolationConfig {
+            enabled: true,
+            attenuation_limit_db: 25.0,
+            pause_gate_extra_db: 20.0,
+            dry_wet_mix: 0.5,
+        };
+        let rep_b = isolate_voice_interleaved_with_report(&mut blended, sr, 1, blend_cfg, false);
+        assert_eq!(rep_b.delay_compensated_samples, 1440);
+        // Cross-correlate blended vs dry at lags -32..+32 and lag +1440: peak MUST be near lag 0, NOT 1440!
+        let corr_at = |lag: isize| -> f64 {
+            let mut s = 0.0f64;
+            for i in 14_000..34_000 {
+                let j = (i as isize + lag) as usize;
+                s += (dry[i] as f64) * (blended[j] as f64);
+            }
+            s
+        };
+        let c0 = corr_at(0);
+        let c_delay = corr_at(1440).abs();
+        assert!(
+            c0 > c_delay * 3.0,
+            "dry_wet_mix=0.5 must be aligned at lag 0 (not 1440-sample delay): corr(0)={c0:.2} vs corr(1440)={c_delay:.2}"
+        );
+
+        // Micro-check 2: attenuation_limit_db actively configures DeepFilterNet3 attenuation (6 dB vs 40 dB)
+        let mut noisy_a = vec![0.0f32; n];
+        let mut rng: u32 = 9001;
+        for i in 0..n {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let noise = (((rng >> 8) as f32 / 8_388_608.0) - 1.0) * 0.06;
+            let speech = if i > 18_000 && i < 30_000 {
+                0.28 * (2.0 * std::f32::consts::PI * 350.0 * i as f32 / sr as f32).sin()
+            } else {
+                0.0
+            };
+            noisy_a[i] = noise + speech;
+        }
+        let mut noisy_b = noisy_a.clone();
+        isolate_voice_interleaved_with_report(
+            &mut noisy_a,
+            sr,
+            1,
+            VoiceIsolationConfig { enabled: true, attenuation_limit_db: 6.0, pause_gate_extra_db: 0.0, dry_wet_mix: 1.0 },
+            false,
+        );
+        isolate_voice_interleaved_with_report(
+            &mut noisy_b,
+            sr,
+            1,
+            VoiceIsolationConfig { enabled: true, attenuation_limit_db: 40.0, pause_gate_extra_db: 0.0, dry_wet_mix: 1.0 },
+            false,
+        );
+        let rms_6db: f32 = noisy_a[2048..14_000].iter().map(|x| x * x).sum::<f32>().sqrt();
+        let rms_40db: f32 = noisy_b[2048..14_000].iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!(
+            rms_40db < rms_6db * 0.45,
+            "attenuation_limit_db=40dB must suppress noise much harder than 6dB: rms_40db={rms_40db:.4} vs rms_6db={rms_6db:.4}"
+        );
     }
 }

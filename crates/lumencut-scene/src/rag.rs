@@ -68,6 +68,8 @@ pub struct ViralEditBlueprint {
     pub color_dna: BlueprintColorDna,
     pub caption_grammar: BlueprintCaptionGrammar,
     #[serde(default)]
+    pub embedding_model: String,
+    #[serde(default)]
     pub embedding: Vec<f32>,
 }
 
@@ -246,32 +248,66 @@ pub fn search_blueprints(
     top_k: usize,
 ) -> Result<Vec<BlueprintSearchHit>> {
     let conn = open_rag_db(db_path)?;
-    let q_emb = embed_blueprint_features(
+    let q_emb_64 = embed_blueprint_features(
         query,
         target_bpm.unwrap_or(120.0),
         7.0,
         clip_count.unwrap_or(8),
     );
     let q_lower = query.to_ascii_lowercase();
+    let q_tokens: Vec<&str> = q_lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 2)
+        .collect();
 
+    // Optional local neural query embedding when DB contains 384-dim sentence-transformers rows
     let mut stmt = conn.prepare("SELECT embedding_json, blueprint_json FROM edit_blueprints")?;
-    let rows = stmt.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+
+    let has_384 = rows.iter().any(|(e, _)| {
+        serde_json::from_str::<Vec<f32>>(e)
+            .map(|v| v.len() == 384)
+            .unwrap_or(false)
+    });
+    let q_emb_384 = if has_384 {
+        try_local_minilm_embed(query)
+    } else {
+        None
+    };
 
     let mut hits = Vec::new();
-    for r in rows {
-        let (emb_s, bp_s) = r?;
+    for (emb_s, bp_s) in rows {
         let emb: Vec<f32> = serde_json::from_str(&emb_s).unwrap_or_default();
         let bp: ViralEditBlueprint = serde_json::from_str(&bp_s)?;
 
-        let mut score = cosine_similarity(&q_emb, &emb);
-        // Exact tag/keyword bonus
-        for tok in q_lower.split_whitespace() {
-            if bp.title.to_ascii_lowercase().contains(tok)
+        // Match embedding space cleanly (384-dim neural MiniLM OR 64-dim hybrid — never cross-dim!)
+        let mut score = if emb.len() == 384 {
+            if let Some(q384) = &q_emb_384 {
+                cosine_similarity(q384, &emb) * 1.35
+            } else {
+                // Re-project blueprint text into 64-dim hybrid space when local Python MiniLM isn't loaded
+                let bp_txt = format!("{} {}", bp.title, bp.niche_tags.join(" "));
+                let bp64 = embed_blueprint_features(
+                    &bp_txt,
+                    bp.audio_profile.bpm,
+                    bp.energy_score,
+                    bp.pacing_timeline.len(),
+                );
+                cosine_similarity(&q_emb_64, &bp64)
+            }
+        } else {
+            cosine_similarity(&q_emb_64, &emb)
+        };
+
+        // Semantic tag + title token bonus
+        let title_l = bp.title.to_ascii_lowercase();
+        for tok in &q_tokens {
+            if title_l.contains(tok)
                 || bp.niche_tags.iter().any(|t| t.to_ascii_lowercase().contains(tok))
             {
-                score += 0.22;
+                score += 0.24;
             }
         }
         // BPM proximity bonus
@@ -292,6 +328,22 @@ pub fn search_blueprints(
     hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
     hits.truncate(top_k.max(1));
     Ok(hits)
+}
+
+/// Optional helper: computes 384-dim `sentence-transformers/all-MiniLM-L6-v2` query vector if installed locally.
+fn try_local_minilm_embed(query: &str) -> Option<Vec<f32>> {
+    let out = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import json, sys; from sentence_transformers import SentenceTransformer; m = SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2'); print(json.dumps(m.encode([sys.argv[1]], normalize_embeddings=True)[0].tolist()))",
+            query,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice::<Vec<f32>>(&out.stdout).ok().filter(|v| v.len() == 384)
 }
 
 pub fn starter_viral_blueprints() -> Vec<ViralEditBlueprint> {
@@ -321,6 +373,7 @@ pub fn starter_viral_blueprints() -> Vec<ViralEditBlueprint> {
             ],
             color_dna: BlueprintColorDna { contrast_ratio: 6.2, shadow_lift: -0.032, estimated_temp_k: 7400.0, avg_saturation: 1.15, subject_bg_stop_delta: 0.35, film_grain: 0.11, halation: 0.14 },
             caption_grammar: BlueprintCaptionGrammar { enabled: true, words_per_chunk: 3, y_safe_zone_pct: 0.78, template_id: "viral-hook-pill".into(), accent_hex: "#DC2626".into() },
+            embedding_model: "hybrid_64_lsh_seed".into(),
             embedding: Vec::new(),
         },
         ViralEditBlueprint {
@@ -347,6 +400,7 @@ pub fn starter_viral_blueprints() -> Vec<ViralEditBlueprint> {
             ],
             color_dna: BlueprintColorDna { contrast_ratio: 5.4, shadow_lift: -0.028, estimated_temp_k: 6000.0, avg_saturation: 1.06, subject_bg_stop_delta: 0.44, film_grain: 0.16, halation: 0.12 },
             caption_grammar: BlueprintCaptionGrammar { enabled: false, words_per_chunk: 4, y_safe_zone_pct: 0.80, template_id: "kinetic-karaoke-captions".into(), accent_hex: "#E85A34".into() },
+            embedding_model: "hybrid_64_lsh_seed".into(),
             embedding: Vec::new(),
         },
         ViralEditBlueprint {
@@ -372,6 +426,7 @@ pub fn starter_viral_blueprints() -> Vec<ViralEditBlueprint> {
             ],
             color_dna: BlueprintColorDna { contrast_ratio: 4.8, shadow_lift: -0.010, estimated_temp_k: 6350.0, avg_saturation: 1.08, subject_bg_stop_delta: 0.25, film_grain: 0.06, halation: 0.05 },
             caption_grammar: BlueprintCaptionGrammar { enabled: true, words_per_chunk: 3, y_safe_zone_pct: 0.76, template_id: "kinetic-karaoke-captions".into(), accent_hex: "#E85A34".into() },
+            embedding_model: "hybrid_64_lsh_seed".into(),
             embedding: Vec::new(),
         },
         ViralEditBlueprint {
@@ -397,6 +452,7 @@ pub fn starter_viral_blueprints() -> Vec<ViralEditBlueprint> {
             ],
             color_dna: BlueprintColorDna { contrast_ratio: 5.8, shadow_lift: -0.022, estimated_temp_k: 5600.0, avg_saturation: 0.96, subject_bg_stop_delta: 0.30, film_grain: 0.18, halation: 0.22 },
             caption_grammar: BlueprintCaptionGrammar { enabled: true, words_per_chunk: 2, y_safe_zone_pct: 0.72, template_id: "viral-hook-pill".into(), accent_hex: "#F59E0B".into() },
+            embedding_model: "hybrid_64_lsh_seed".into(),
             embedding: Vec::new(),
         },
     ]

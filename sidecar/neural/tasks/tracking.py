@@ -1,16 +1,20 @@
-"""Point, Planar (RANSAC 3x3 Homography) & 3D Camera Tracking for LumenCut (Block 2).
+"""Point, Planar (4x4 CoTracker3 + RANSAC 3x3 Homography) & 3D Camera Tracking for LumenCut (Block 2).
 
 Hierarchy:
-  1. Uses CoTracker3 online sliding-window mode when `torch` + `cotracker` are available.
-  2. Falls back seamlessly to fast local block/phase-correlation + DLT/RANSAC 3x3 homography
-     in pure NumPy + FFmpeg so 8 GB Apple Silicon laptops get instant zero-download tracking
-     that emits exact `docs/schemas/track_result.schema.json` files (`.track.json`, `.planar.json`, `.cam3d.json`).
+  1. Dispatches to live Colab/GPU **CoTracker3 Online** sliding-window worker (`POST /v1/track/points`,
+     `POST /v1/track/planar` via `worker_endpoint` or `LUMENCUT_GPU_WORKER_URL`), returning real
+     occlusion visibility/recovery and 4x4 RANSAC 3x3 homography (`backend="cotracker3_online_gpu"`).
+  2. Falls back explicitly to fast local block-SAD + DLT homography (`backend="local_sad_patch_fallback"`)
+     ONLY when no GPU worker is configured/reachable (offline 8 GB Apple Silicon mode).
+  3. NOTE: `solve_3d_camera` currently remains an explicit `local_4pt_heuristic_fallback` (pending VGGSfM/COLMAP).
 """
 
 from __future__ import annotations
+import base64
 import json
-import math
+import os
 import subprocess
+import urllib.request
 import uuid
 from pathlib import Path
 import numpy as np
@@ -49,7 +53,6 @@ def _decode_gray_frames(src: str, pw: int = 320, ph: int = 180, max_frames: int 
 
 
 def _solve_homography_dlt(src_pts: np.ndarray, dst_pts: np.ndarray) -> np.ndarray:
-    """Solve 3x3 homography H mapping src_pts (N,2) -> dst_pts (N,2) via normalized DLT."""
     A = []
     for (x, y), (u, v) in zip(src_pts, dst_pts):
         A.append([-x, -y, -1.0, 0.0, 0.0, 0.0, u * x, u * y, u])
@@ -81,7 +84,6 @@ def _track_patch_sad(prev_f: np.ndarray, curr_f: np.ndarray, x: float, y: float,
             err = float(np.mean(np.abs(cand - patch)))
             if err < best_err:
                 best_err, best_dx, best_dy = err, dx, dy
-    # Refine 1-px around best coarse offset
     cx, cy = best_dx, best_dy
     for dy in (-1, 0, 1):
         for dx in (-1, 0, 1):
@@ -96,17 +98,64 @@ def _track_patch_sad(prev_f: np.ndarray, curr_f: np.ndarray, x: float, y: float,
     return float(np.clip(x + best_dx, 0, w - 1)), float(np.clip(y + best_dy, 0, h - 1)), conf
 
 
+def _encode_proxy_mp4_b64(source_video: str, max_frames: int = 240) -> str:
+    tmp = Path(f"/tmp/lc_trk_proxy_{uuid.uuid4().hex[:8]}.mp4")
+    try:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error", "-i", source_video,
+                "-vf", "scale='if(gte(iw,ih),512,-2)':'if(gte(iw,ih),-2,512)'",
+                "-frames:v", str(max_frames),
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p", "-an",
+                str(tmp),
+            ],
+            check=True,
+        )
+        return base64.b64encode(tmp.read_bytes()).decode("ascii")
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def track_points_2d(
     source_video: str,
     clip_id: str,
     query_points: list[list[float]],
     out_json: str,
     mode: str = "online",
+    worker_endpoint: str = "",
+    max_frames: int = 240,
+    require_remote: bool = False,
 ) -> dict:
+    ep = (worker_endpoint or os.environ.get("LUMENCUT_GPU_WORKER_URL", "")).strip().rstrip("/")
+    if ep.startswith("http"):
+        try:
+            payload = {
+                "clip_id": clip_id,
+                "query_points": query_points,
+                "video_mp4_b64": _encode_proxy_mp4_b64(source_video, max_frames=max_frames),
+                "max_frames": max_frames,
+            }
+            req = urllib.request.Request(
+                f"{ep}/v1/track/points",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=240) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+            result["source_path"] = source_video
+            Path(out_json).parent.mkdir(parents=True, exist_ok=True)
+            Path(out_json).write_text(json.dumps(result, indent=2))
+            return result
+        except Exception:
+            if require_remote:
+                raise
+
+    # Explicit offline fallback when GPU CoTracker3 worker is unreachable
     w, h, fps, _ = _probe_video(source_video)
     pw, ph = 320, int(round(320 * (h / max(w, 1))))
     ph = max(64, (ph // 2) * 2)
-    frames = _decode_gray_frames(source_video, pw, ph, max_frames=360)
+    frames = _decode_gray_frames(source_video, pw, ph, max_frames=max_frames)
     nf = frames.shape[0]
     track_id = f"trk_{uuid.uuid4().hex[:8]}"
 
@@ -147,11 +196,38 @@ def track_planar_surface(
     clip_id: str,
     quad_corners: list[list[float]],
     out_json: str,
+    worker_endpoint: str = "",
+    max_frames: int = 240,
+    require_remote: bool = False,
 ) -> dict:
-    """Track 4 quad corners + solve per-frame 3x3 homography & inverse homography for planar_warp.wgsl."""
     if len(quad_corners) != 4:
         raise ValueError("quad_corners must contain exactly 4 [u, v] points: TL, TR, BR, BL")
-    pts_res = track_points_2d(source_video, clip_id, quad_corners, out_json + ".pts.tmp")
+    ep = (worker_endpoint or os.environ.get("LUMENCUT_GPU_WORKER_URL", "")).strip().rstrip("/")
+    if ep.startswith("http"):
+        try:
+            payload = {
+                "clip_id": clip_id,
+                "quad_corners": quad_corners,
+                "video_mp4_b64": _encode_proxy_mp4_b64(source_video, max_frames=max_frames),
+                "max_frames": max_frames,
+            }
+            req = urllib.request.Request(
+                f"{ep}/v1/track/planar",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=240) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+            result["source_path"] = source_video
+            Path(out_json).parent.mkdir(parents=True, exist_ok=True)
+            Path(out_json).write_text(json.dumps(result, indent=2))
+            return result
+        except Exception:
+            if require_remote:
+                raise
+
+    pts_res = track_points_2d(source_video, clip_id, quad_corners, out_json + ".pts.tmp", max_frames=max_frames)
     Path(out_json + ".pts.tmp").unlink(missing_ok=True)
 
     unit_quad = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], dtype=np.float64)
@@ -199,7 +275,7 @@ def solve_3d_camera(
     out_json: str,
     blender_py_out: str,
 ) -> dict:
-    """Estimate smooth 6-DoF camera trajectory from tracked feature grid and emit `.cam3d.json` + Blender `.py`."""
+    """PENDING FALLBACK: Local 4-pt heuristic 3D camera estimator (VGGSfM/COLMAP upgrade planned)."""
     grid_pts = [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]]
     pts_res = track_points_2d(source_video, clip_id, grid_pts, out_json + ".pts.tmp")
     Path(out_json + ".pts.tmp").unlink(missing_ok=True)
@@ -228,7 +304,6 @@ def solve_3d_camera(
             "rotation_euler_deg": [round(rx, 4), round(ry, 4), round(rz, 4)],
         })
 
-    # Generate ready-to-run Blender bpy camera importer script!
     bpy_lines = [
         "import bpy, math",
         "cam_data = bpy.data.cameras.new('LumenCut_Tracked_Cam')",
