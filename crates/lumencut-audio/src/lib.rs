@@ -11,7 +11,11 @@ pub use sfx::{
     default_sfx_db_path, find_peak_offset_s, index_sfx_folder, resolve_or_synthesize_sfx,
     synthesize_procedural_sfx_stereo, SfxEntry,
 };
-pub use voice_iso::{isolate_voice_interleaved, isolate_voice_mono, VoiceIsolationConfig};
+pub use voice_iso::{
+    isolate_voice_interleaved, isolate_voice_interleaved_with_report, isolate_voice_mono,
+    isolate_voice_mono_deepfilternet3, isolate_voice_mono_wiener_fallback, resample_mono_lanczos,
+    VoiceIsolationConfig, VoiceIsolationReport,
+};
 
 use anyhow::{Context, Result};
 use std::path::Path;
@@ -149,5 +153,53 @@ mod tests {
         assert!(std::path::Path::new(&cue.file_path).exists());
         assert!(cue.peak_offset_s > 0.1 && cue.peak_offset_s < 0.5);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn deepfilternet3_onnx_resamples_44100_and_48000_mono_and_stereo() {
+        let cfg = VoiceIsolationConfig {
+            enabled: true,
+            attenuation_limit_db: 35.0,
+            pause_gate_extra_db: 20.0,
+            dry_wet_mix: 1.0,
+        };
+        for &sr in &[44_100u32, 48_000u32] {
+            for &ch in &[1u32, 2u32] {
+                let n_frames = sr as usize; // 1.0 second
+                let mut buf = vec![0.0f32; n_frames * ch as usize];
+                let mut rng: u32 = 1337 + sr + ch;
+                for i in 0..n_frames {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let noise = (((rng >> 8) as f32 / 8_388_608.0) - 1.0) * 0.05;
+                    let sig = if i > n_frames / 3 && i < (n_frames * 2) / 3 {
+                        0.25 * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / sr as f32).sin()
+                    } else {
+                        0.0
+                    };
+                    for c in 0..ch as usize {
+                        buf[i * ch as usize + c] = noise + sig;
+                    }
+                }
+                let quiet_in: f32 = buf[2048 * ch as usize..10_000 * ch as usize]
+                    .iter()
+                    .map(|x| x * x)
+                    .sum::<f32>()
+                    .sqrt();
+                let rep = isolate_voice_interleaved_with_report(&mut buf, sr, ch, cfg, false);
+                assert_eq!(rep.engine_used, "deepfilternet3_onnx");
+                assert_eq!(rep.resampled_to_48khz, sr != 48_000);
+                assert_eq!(buf.len(), n_frames * ch as usize);
+                assert!(buf.iter().all(|x| x.is_finite()));
+                let quiet_out: f32 = buf[2048 * ch as usize..10_000 * ch as usize]
+                    .iter()
+                    .map(|x| x * x)
+                    .sum::<f32>()
+                    .sqrt();
+                assert!(
+                    quiet_out < quiet_in * 0.25,
+                    "DeepFilterNet3 ONNX must strongly suppress noise at {sr}Hz/{ch}ch: {quiet_out} vs {quiet_in}"
+                );
+            }
+        }
     }
 }

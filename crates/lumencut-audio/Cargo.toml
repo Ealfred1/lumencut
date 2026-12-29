@@ -14,4 +14,6 @@ rustfft.workspace = true
 hound.workspace = true
 rusqlite.workspace = true
 dirs.workspace = true
+deep-filter-rt = "0.2.1"
+ndarray = "0.17"
 lumencut-scene = { path = "../lumencut-scene" }
