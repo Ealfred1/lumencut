@@ -1,0 +1,48 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: transparent !important;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif;
+    color: rgba(255, 255, 255, 0.96);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .wrap {
+    display: flex; flex-direction: column; gap: 6px; padding-left: 160px;
+    text-shadow: 0 2px 14px rgba(0, 0, 0, 0.35);
+  }
+  .kicker { font-size: 28px; font-weight: 400; color: rgba(255, 255, 255, 0.78); letter-spacing: 0.01em; }
+  .main { font-size: 74px; font-weight: 600; letter-spacing: -0.03em; line-height: 1.02; }
+  .sub { font-size: 24px; font-weight: 500; letter-spacing: 0.14em; color: rgba(235, 245, 255, 0.88); }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="kicker" id="l1">Edited on</div>
+    <div class="main" id="l2">LumenCut</div>
+    <div class="sub" id="l3">METAL GPU • APPLE SILICON M1</div>
+  </div>
+<script>
+window.__lumencutSetTime = function(t, prog, frame, params) {
+  if (params && params.kicker) document.getElementById('l1').textContent = params.kicker;
+  if (params && params.title) document.getElementById('l2').textContent = params.title;
+  if (params && params.subtitle) document.getElementById('l3').textContent = params.subtitle;
+  const anim = (id, delay) => {
+    const el = document.getElementById(id);
+    const u = Math.max(0, Math.min(1, (t - delay) / 0.38));
+    const e = 1 - Math.pow(1 - u, 3);
+    el.style.opacity = e.toFixed(4);
+    el.style.transform = `translateY(${((1 - e) * 22).toFixed(1)}px)`;
+  };
+  anim('l1', 0.05);
+  anim('l2', 0.18);
+  anim('l3', 0.34);
+};
+window.__lumencutSetTime(0, 0, 0, {});
+</script>
+</body>
+</html>

@@ -8,18 +8,20 @@ use lumencut_audio::{
     resolve_or_synthesize_sfx,
 };
 use lumencut_engine::{
-    analyze_and_stabilize_clip, extract_audio_wav, extract_frame_rgba, generate_image_person_mask,
+    analyze_and_stabilize_clip, detect_hand_and_face_landmarks, extract_audio_wav,
+    extract_foreground_matte, extract_frame_rgba, generate_image_person_mask,
     generate_video_person_mask, probe_media, render_timeline_to_mp4, run_qc_gate, GpuRenderer,
     RenderViewMode, TimelineExportOptions,
 };
 use lumencut_scene::{
     builtin_templates, default_rag_db_path, export_otio_json, get_blueprint_by_id,
-    instantiate_motion_template, search_blueprints, AlignedWord, AnimatedTransform, Clip,
-    ClipTransition, ColorNode, CrdtProjectStore, EasingKind, FxBurst, FxEmitterEffect,
-    FxEmitterKind, FxNozzle, GpuTransitionKind, GraphicLayer, GraphicLayerKind, Keyframe,
-    KeyframeTrack, LensBokehEffect, LensBokehZone, PlanarOverlay, Project, RationalTime,
-    ShaderEffect, ShaderEffectKind, StyleBlueprint, TimeRange, TimeRemapPoint, TimeRemapTrack,
-    TimelineItem, TrackKind, VirtualLight, VirtualLightKind,
+    instantiate_motion_template, search_blueprints, AlignedWord, AnimatedTransform, ArShaderFxKind,
+    ArShaderFxSpec, BlendMode, Clip, ClipTransition, ColorNode, CrdtProjectStore, EasingKind,
+    FxBurst, FxEmitterEffect, FxEmitterKind, FxNozzle, GpuTransitionKind, GraphicLayer,
+    GraphicLayerKind, Keyframe, KeyframeTrack, Layer3DTransform, LensBokehEffect, LensBokehZone,
+    PlanarOverlay, Project, RationalTime, ShaderEffect, ShaderEffectKind, StyleBlueprint,
+    TimeRange, TimeRemapPoint, TimeRemapTrack, TimelineItem, TrackKind, Transform3DKeyframe,
+    VideoLayerSpec, VirtualLight, VirtualLightKind,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -557,6 +559,96 @@ impl McpServer {
                         "model_tier": { "type": "string", "enum": ["1.3b_t4_fast", "14b_a100_hero", "dbl_layered_rgba"] },
                         "worker_endpoint": { "type": "string" }
                     }
+                }), None),
+                tool_def("vfx_detect_hand_and_face_landmarks", "Run native Apple Neural Engine single-pass 21-point hand pose + face/pupil landmark tracking with One-Euro smoothing and automatic tap/swipe gesture event detection (.landmarks.json).", json!({
+                    "type": "object",
+                    "required": ["clip_id"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "clip_id": { "type": "string" },
+                        "detect_hands": { "type": "boolean" },
+                        "detect_face": { "type": "boolean" },
+                        "smoothing_beta": { "type": "number" }
+                    }
+                }), None),
+                tool_def("vfx_extract_foreground_matte", "Extract per-frame foreground/person/hand-gated segmentation matte on Apple Neural Engine (`person_accurate`, `foreground_instance` macOS 14+, or `hand_gated` intersecting 21-pt hand+forearm hull for tabletop HUD occlusion).", json!({
+                    "type": "object",
+                    "required": ["clip_id"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "clip_id": { "type": "string" },
+                        "mode": { "type": "string", "enum": ["person_accurate", "foreground_instance", "hand_gated"] },
+                        "attach_to_clip": { "type": "boolean" }
+                    }
+                }), None),
+                tool_def("edit_upsert_video_layer", "Upsert an ordered multi-track video/sequence compositing layer (`V1..Vn`) with GPU blend mode (`normal`, `screen`, `add`, `multiply`, `overlay`), opacity, optional matte, and 4-8px edge light-wrap.", json!({
+                    "type": "object",
+                    "required": ["media_path", "in_s", "out_s"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "layer_id": { "type": "string" },
+                        "track_index": { "type": "integer" },
+                        "z_index": { "type": "integer" },
+                        "media_path": { "type": "string" },
+                        "in_s": { "type": "number" },
+                        "out_s": { "type": "number" },
+                        "blend_mode": { "type": "string", "enum": ["normal", "screen", "add", "multiply", "overlay"] },
+                        "opacity": { "type": "number" },
+                        "matte_path": { "type": "string" },
+                        "invert_matte": { "type": "boolean" },
+                        "light_wrap_strength": { "type": "number" }
+                    }
+                }), None),
+                tool_def("edit_set_layer_3d_transform", "Attach 2.5D/3D perspective keyframes, live 4-level Dual-Kawase frosted glass optics (chromatic refraction + Fresnel specular rim), and 7-tap per-pixel velocity motion blur to a video/UI layer.", json!({
+                    "type": "object",
+                    "required": ["layer_id", "keyframes_3d"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "layer_id": { "type": "string" },
+                        "fov_deg": { "type": "number" },
+                        "frosted_glass": { "type": "boolean" },
+                        "glass_tint": { "type": "array", "items": { "type": "number" } },
+                        "glass_radius_px": { "type": "number" },
+                        "refraction_px": { "type": "number" },
+                        "motion_blur_shutter": { "type": "number" },
+                        "keyframes_3d": { "type": "array", "items": { "type": "object" } }
+                    }
+                }), None),
+                tool_def("graphics_render_html_ui_sequence", "Render a transparent HTML5/CSS3/SVG motion-UI template (visionOS frosted cards, swipe sliders, carousels, NLE panels, lid typography) deterministically via Chrome CDP into a content-hash cached RGBA PNG sequence.", json!({
+                    "type": "object",
+                    "required": ["html_template_or_path"],
+                    "properties": {
+                        "html_template_or_path": { "type": "string" },
+                        "width": { "type": "integer" },
+                        "height": { "type": "integer" },
+                        "fps": { "type": "number" },
+                        "duration_s": { "type": "number" },
+                        "params_json": { "type": "object" }
+                    }
+                }), None),
+                tool_def("vfx_add_ar_shader_fx", "Attach a v1.4.0 Pro AR/VFX Metal GPU shader pass (`saber_outline`, `fractal_lightning`, `radial_zoom_blur`, `emissive_bloom`, `pupil_glow`, `timeline_tunnel`) with optional `.landmarks.json` / `.planar.json` bindings.", json!({
+                    "type": "object",
+                    "required": ["fx_type", "in_s", "out_s"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "target_id": { "type": "string" },
+                        "fx_type": { "type": "string", "enum": ["saber_outline", "fractal_lightning", "radial_zoom_blur", "emissive_bloom", "pupil_glow", "timeline_tunnel"] },
+                        "in_s": { "type": "number" },
+                        "out_s": { "type": "number" },
+                        "params_json": { "type": "object" },
+                        "bindings": { "type": "object" }
+                    }
+                }), None),
+                tool_def("edit_trigger_sfx_from_events", "Ingest tap/swipe timestamps from `.landmarks.json` or explicit event lists and place peak-aligned tactile foley SFX cues (`ui_tap_glass`, `glass_whoosh`, `electric_zap`, `power_hum_bloom`, `whip_pan_whoosh`, `sub_drop`) on `bus_sfx`.", json!({
+                    "type": "object",
+                    "required": ["events_source"],
+                    "properties": {
+                        "branch": { "type": "string" },
+                        "events_source": { "description": "Path to .landmarks.json OR inline array of {type, time_s} event objects" },
+                        "event_to_sfx_map": { "type": "object" },
+                        "gain_db": { "type": "number" },
+                        "time_offset_s": { "type": "number" }
+                    }
                 }), None)
             ]
         })
@@ -732,6 +824,13 @@ impl McpServer {
             "rag_search_edit_blueprints" => self.tool_rag_search(&args),
             "edit_apply_rag_blueprint" => self.tool_apply_rag_blueprint(&branch, &args),
             "vfx_insert_generative_object" => self.tool_insert_generative_object(&branch, &args),
+            "vfx_detect_hand_and_face_landmarks" => self.tool_detect_hand_and_face_landmarks(&branch, &args),
+            "vfx_extract_foreground_matte" => self.tool_extract_foreground_matte(&branch, &args),
+            "edit_upsert_video_layer" => self.tool_upsert_video_layer(&branch, &args),
+            "edit_set_layer_3d_transform" => self.tool_set_layer_3d_transform(&branch, &args),
+            "graphics_render_html_ui_sequence" => self.tool_render_html_ui_sequence(&args),
+            "vfx_add_ar_shader_fx" => self.tool_add_ar_shader_fx(&branch, &args),
+            "edit_trigger_sfx_from_events" => self.tool_trigger_sfx_from_events(&branch, &args),
             "edit_apply_caption_template" => self.tool_apply_caption(&branch, &args),
             "edit_upsert_graphic_layer" => self.tool_upsert_graphic(&branch, &args),
             "edit_apply_style_blueprint" => self.tool_apply_style(&branch, &args),
@@ -1878,6 +1977,7 @@ impl McpServer {
                 replacement_media_path: replacement.clone(),
                 feather,
                 opacity,
+                sequence_fps: args.get("sequence_fps").and_then(|v| v.as_f64()),
             });
             Ok(())
         })?;
@@ -2489,6 +2589,366 @@ impl McpServer {
                 "stage_timings": stats.stage_timings,
                 "qc": qc
             }),
+            None,
+        ))
+    }
+
+    // -------------------------------------------------------------------------
+    // v1.4.0 AR/HUD Compositor & Pro VFX MCP Tools (38 -> 45 Live Tools)
+    // -------------------------------------------------------------------------
+
+    fn tool_detect_hand_and_face_landmarks(&self, branch: &str, args: &Value) -> Result<Value> {
+        let clip_id = args["clip_id"].as_str().ok_or_else(|| anyhow!("Missing clip_id"))?;
+        let src_vid = self.resolve_clip_source_path(branch, clip_id)?;
+        let detect_hands = args.get("detect_hands").and_then(|v| v.as_bool()).unwrap_or(true);
+        let detect_face = args.get("detect_face").and_then(|v| v.as_bool()).unwrap_or(true);
+        let beta = args.get("smoothing_beta").and_then(|v| v.as_f64()).unwrap_or(0.05) as f32;
+        let out_json = self.work_dir.join(format!(
+            "landmarks_{}.landmarks.json",
+            &clip_id[..clip_id.len().min(8)]
+        ));
+        let parsed = detect_hand_and_face_landmarks(&src_vid, &out_json, detect_hands, detect_face, beta)?;
+        Ok(tool_ok(
+            format!(
+                "Detected Apple Vision ANE hand/face landmarks ({} frames, {} events) -> {}",
+                parsed["frame_count"],
+                parsed["events"].as_array().map(|a| a.len()).unwrap_or(0),
+                out_json.display()
+            ),
+            json!({
+                "landmarks_path": out_json.to_string_lossy(),
+                "frame_count": parsed["frame_count"],
+                "active_hand_frames": parsed["active_hand_frames"],
+                "hand_confidence_ge_070_ratio": parsed["hand_confidence_ge_070_ratio"],
+                "events": parsed["events"]
+            }),
+            None,
+        ))
+    }
+
+    fn tool_extract_foreground_matte(&self, branch: &str, args: &Value) -> Result<Value> {
+        let clip_id = args["clip_id"].as_str().ok_or_else(|| anyhow!("Missing clip_id"))?;
+        let src_vid = self.resolve_clip_source_path(branch, clip_id)?;
+        let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("person_accurate");
+        let attach = args.get("attach_to_clip").and_then(|v| v.as_bool()).unwrap_or(true);
+        let out_mp4 = self.work_dir.join(format!(
+            "matte_{}_{}.mp4",
+            mode,
+            &clip_id[..clip_id.len().min(8)]
+        ));
+        let summary = extract_foreground_matte(&src_vid, &out_mp4, mode)?;
+        let mask_path_str = out_mp4.to_string_lossy().to_string();
+        if attach {
+            let mut store = self.store.lock().unwrap();
+            let _ = store.mutate_branch(branch, format!("Attach {mode} foreground matte"), |proj| {
+                if let Some(c) = proj.find_clip_mut(clip_id) {
+                    c.vfx_dag.subject_mask_id = Some(mask_path_str.clone());
+                }
+                Ok(())
+            });
+        }
+        Ok(tool_ok(
+            format!("Extracted Apple Neural Engine '{mode}' matte -> {mask_path_str} ({summary})"),
+            json!({ "matte_path": mask_path_str, "mode": mode, "telemetry": summary }),
+            None,
+        ))
+    }
+
+    fn tool_upsert_video_layer(&self, branch: &str, args: &Value) -> Result<Value> {
+        let media_path = args["media_path"].as_str().ok_or_else(|| anyhow!("Missing media_path"))?.to_string();
+        let in_s = args["in_s"].as_f64().ok_or_else(|| anyhow!("Missing in_s"))?;
+        let out_s = args["out_s"].as_f64().ok_or_else(|| anyhow!("Missing out_s"))?;
+        let track_index = args.get("track_index").and_then(|v| v.as_i64()).unwrap_or(2) as i32;
+        let z_index = args.get("z_index").and_then(|v| v.as_i64()).unwrap_or(track_index as i64) as i32;
+        let opacity = args.get("opacity").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+        let invert_matte = args.get("invert_matte").and_then(|v| v.as_bool()).unwrap_or(false);
+        let light_wrap_strength = args.get("light_wrap_strength").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let matte_path = args.get("matte_path").and_then(|v| v.as_str()).map(String::from);
+        let blend_mode = match args.get("blend_mode").and_then(|v| v.as_str()).unwrap_or("normal") {
+            "screen" => BlendMode::Screen,
+            "add" => BlendMode::Add,
+            "multiply" => BlendMode::Multiply,
+            "overlay" => BlendMode::Overlay,
+            _ => BlendMode::Normal,
+        };
+        let layer_id = args
+            .get("layer_id")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| format!("layer_{}", &Uuid::new_v4().to_string()[..8]));
+
+        let mut store = self.store.lock().unwrap();
+        let lid_ret = layer_id.clone();
+        let handle = store.mutate_branch(branch, format!("Upsert video layer {layer_id}"), |proj| {
+            let existing_3d = proj
+                .video_layers
+                .iter()
+                .find(|l| l.id == layer_id)
+                .and_then(|l| l.transform_3d.clone());
+            proj.video_layers.retain(|l| l.id != layer_id);
+            proj.video_layers.push(VideoLayerSpec {
+                id: layer_id.clone(),
+                track_index,
+                z_index,
+                media_path: media_path.clone(),
+                in_s,
+                out_s,
+                blend_mode,
+                opacity,
+                matte_path: matte_path.clone(),
+                invert_matte,
+                light_wrap_strength,
+                transform_3d: existing_3d,
+            });
+            Ok(())
+        })?;
+        Ok(tool_ok(
+            format!("Upserted multi-track layer '{lid_ret}' (z={z_index}, {in_s:.2}s..{out_s:.2}s, mode={blend_mode:?}) ({})", handle.handle),
+            json!({ "layer_id": lid_ret, "state_handle": handle.handle, "z_index": z_index }),
+            None,
+        ))
+    }
+
+    fn tool_set_layer_3d_transform(&self, branch: &str, args: &Value) -> Result<Value> {
+        let layer_id = args["layer_id"].as_str().ok_or_else(|| anyhow!("Missing layer_id"))?;
+        let fov_deg = args.get("fov_deg").and_then(|v| v.as_f64()).unwrap_or(50.0) as f32;
+        let frosted_glass = args.get("frosted_glass").and_then(|v| v.as_bool()).unwrap_or(false);
+        let glass_radius_px = args.get("glass_radius_px").and_then(|v| v.as_f64()).unwrap_or(28.0) as f32;
+        let refraction_px = args.get("refraction_px").and_then(|v| v.as_f64()).unwrap_or(1.5) as f32;
+        let motion_blur_shutter = args.get("motion_blur_shutter").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+        let glass_tint = args
+            .get("glass_tint")
+            .and_then(|v| v.as_array())
+            .filter(|a| a.len() == 4)
+            .map(|a| [
+                a[0].as_f64().unwrap_or(0.82) as f32,
+                a[1].as_f64().unwrap_or(0.90) as f32,
+                a[2].as_f64().unwrap_or(1.0) as f32,
+                a[3].as_f64().unwrap_or(0.18) as f32,
+            ])
+            .unwrap_or([0.82, 0.90, 1.0, 0.18]);
+
+        let mut keyframes = Vec::new();
+        if let Some(arr) = args.get("keyframes_3d").and_then(|v| v.as_array()) {
+            for k in arr {
+                keyframes.push(Transform3DKeyframe {
+                    time_s: k.get("time_s").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    x: k.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                    y: k.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                    z: k.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                    rx_deg: k.get("rx_deg").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                    ry_deg: k.get("ry_deg").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                    rz_deg: k.get("rz_deg").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                    sx: k.get("sx").and_then(|v| v.as_f64()).unwrap_or(0.6) as f32,
+                    sy: k.get("sy").and_then(|v| v.as_f64()).unwrap_or(0.6) as f32,
+                    opacity: k.get("opacity").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                });
+            }
+        }
+        keyframes.sort_by(|a, b| a.time_s.partial_cmp(&b.time_s).unwrap_or(std::cmp::Ordering::Equal));
+        let kf_count = keyframes.len();
+
+        let mut store = self.store.lock().unwrap();
+        let handle = store.mutate_branch(branch, format!("Set 3D transform on {layer_id}"), |proj| {
+            let layer = proj
+                .video_layers
+                .iter_mut()
+                .find(|l| l.id == layer_id)
+                .ok_or_else(|| anyhow!("Video layer '{layer_id}' not found"))?;
+            layer.transform_3d = Some(Layer3DTransform {
+                enabled: true,
+                fov_deg,
+                frosted_glass,
+                glass_tint,
+                glass_radius_px,
+                refraction_px,
+                motion_blur_shutter,
+                keyframes,
+            });
+            Ok(())
+        })?;
+        Ok(tool_ok(
+            format!("Configured 3D perspective transform ({kf_count} keyframes, frosted_glass={frosted_glass}, fov={fov_deg}°) on layer '{layer_id}' ({})", handle.handle),
+            json!({ "layer_id": layer_id, "keyframes": kf_count, "frosted_glass": frosted_glass, "state_handle": handle.handle }),
+            None,
+        ))
+    }
+
+    fn tool_render_html_ui_sequence(&self, args: &Value) -> Result<Value> {
+        let tpl = args["html_template_or_path"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Missing html_template_or_path"))?;
+        let w = args.get("width").and_then(|v| v.as_u64()).unwrap_or(960);
+        let h = args.get("height").and_then(|v| v.as_u64()).unwrap_or(540);
+        let fps = args.get("fps").and_then(|v| v.as_f64()).unwrap_or(30.0);
+        let dur = args.get("duration_s").and_then(|v| v.as_f64()).unwrap_or(2.0);
+        let params = args.get("params_json").cloned().unwrap_or_else(|| json!({}));
+        let script = Self::repo_root_dir().join("sidecar/graphics/html_ui_renderer.py");
+
+        let out = std::process::Command::new("python3")
+            .args([
+                script.to_str().unwrap_or(""),
+                "--template", tpl,
+                "--width", &w.to_string(),
+                "--height", &h.to_string(),
+                "--fps", &format!("{fps:.3}"),
+                "--duration", &format!("{dur:.3}"),
+                "--params", &serde_json::to_string(&params)?,
+            ])
+            .output()?;
+        if !out.status.success() {
+            return Err(anyhow!("html_ui_renderer.py failed: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+        let parsed: Value = serde_json::from_slice(&out.stdout)?;
+        Ok(tool_ok(
+            format!(
+                "Rendered transparent HTML5/CSS3/SVG UI sequence ({} frames @ {}x{}, status={}) -> {}",
+                parsed["frame_count"], w, h, parsed["status"], parsed["sequence_dir"]
+            ),
+            parsed,
+            None,
+        ))
+    }
+
+    fn tool_add_ar_shader_fx(&self, branch: &str, args: &Value) -> Result<Value> {
+        let fx_str = args["fx_type"].as_str().ok_or_else(|| anyhow!("Missing fx_type"))?;
+        let kind = match fx_str {
+            "saber_outline" => ArShaderFxKind::SaberOutline,
+            "fractal_lightning" => ArShaderFxKind::FractalLightning,
+            "radial_zoom_blur" => ArShaderFxKind::RadialZoomBlur,
+            "emissive_bloom" => ArShaderFxKind::EmissiveBloom,
+            "pupil_glow" => ArShaderFxKind::PupilGlow,
+            "timeline_tunnel" => ArShaderFxKind::TimelineTunnel,
+            other => return Err(anyhow!("Unsupported fx_type: {other}")),
+        };
+        let in_s = args["in_s"].as_f64().ok_or_else(|| anyhow!("Missing in_s"))?;
+        let out_s = args["out_s"].as_f64().ok_or_else(|| anyhow!("Missing out_s"))?;
+        let target_id = args.get("target_id").and_then(|v| v.as_str()).unwrap_or("main").to_string();
+        let params = args.get("params_json").cloned().unwrap_or_else(|| json!({}));
+        let bindings = args.get("bindings").cloned().unwrap_or_else(|| json!({}));
+        let fx_id = format!("arfx_{}", &Uuid::new_v4().to_string()[..8]);
+
+        let mut store = self.store.lock().unwrap();
+        let ret_id = fx_id.clone();
+        let handle = store.mutate_branch(branch, format!("Add AR VFX shader {fx_str}"), |proj| {
+            proj.ar_shader_fx.push(ArShaderFxSpec {
+                id: fx_id.clone(),
+                enabled: true,
+                target_id: target_id.clone(),
+                kind,
+                in_s,
+                out_s,
+                params: params.clone(),
+                bindings: bindings.clone(),
+            });
+            Ok(())
+        })?;
+        Ok(tool_ok(
+            format!("Attached Pro AR/VFX GPU shader '{fx_str}' ({in_s:.2}s..{out_s:.2}s) -> {ret_id} ({})", handle.handle),
+            json!({ "fx_id": ret_id, "fx_type": fx_str, "state_handle": handle.handle }),
+            None,
+        ))
+    }
+
+    fn tool_trigger_sfx_from_events(&self, branch: &str, args: &Value) -> Result<Value> {
+        let gain_db = args.get("gain_db").and_then(|v| v.as_f64()).unwrap_or(-6.0) as f32;
+        let offset_s = args.get("time_offset_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let ev_map = args.get("event_to_sfx_map");
+
+        let events: Vec<Value> = if let Some(path_s) = args["events_source"].as_str() {
+            let txt = std::fs::read_to_string(path_s)?;
+            let v: Value = serde_json::from_str(&txt)?;
+            v.get("events")
+                .and_then(|e| e.as_array())
+                .cloned()
+                .or_else(|| v.as_array().cloned())
+                .unwrap_or_default()
+        } else if let Some(arr) = args["events_source"].as_array() {
+            arr.clone()
+        } else {
+            return Err(anyhow!("events_source must be a .landmarks.json path or array of events"));
+        };
+
+        let db_path = default_sfx_db_path();
+        let sfx_out_dir = self.work_dir.join("sfx");
+        let mut inserted = Vec::new();
+        let mut store = self.store.lock().unwrap();
+
+        let handle = store.mutate_branch(branch, "Trigger tactile SFX from events", |proj| {
+            let fps = proj.fps;
+            if !proj.audio_buses.contains_key("bus_sfx") {
+                let mut bus = lumencut_scene::AudioBus::dialogue_default();
+                bus.id = "bus_sfx".to_string();
+                bus.name = "Tactile Foley & SFX".to_string();
+                bus.gain_db = 0.0;
+                proj.audio_buses.insert("bus_sfx".to_string(), bus);
+            }
+            let sfx_track_idx = if let Some(idx) = proj.timeline.tracks.iter().position(|t| t.name == "A3 SFX & Foley") {
+                idx
+            } else {
+                proj.timeline.tracks.push(lumencut_scene::Track::new("A3 SFX & Foley", TrackKind::Audio));
+                proj.timeline.tracks.len() - 1
+            };
+
+            for ev in &events {
+                let ev_type = ev.get("type").and_then(|v| v.as_str()).unwrap_or("tap");
+                let ev_t = ev.get("time_s").and_then(|v| v.as_f64()).unwrap_or(0.0) + offset_s;
+                let default_cue = match ev_type {
+                    "tap" => "ui_tap_glass",
+                    "swipe_left" | "swipe_right" => "glass_whoosh",
+                    "lightning" | "zap" => "electric_zap",
+                    "saber" | "bloom" => "power_hum_bloom",
+                    "whip" | "cut" => "whip_pan_whoosh",
+                    _ => "sub_drop",
+                };
+                let cue_kind = ev_map
+                    .and_then(|m| m.get(ev_type))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(default_cue);
+                let dur = match cue_kind {
+                    "ui_tap_glass" => 0.22,
+                    "glass_whoosh" | "whip_pan_whoosh" => 0.45,
+                    "electric_zap" => 0.85,
+                    "power_hum_bloom" => 1.1,
+                    _ => 0.55,
+                };
+                let entry = resolve_or_synthesize_sfx(&db_path, cue_kind, dur, &sfx_out_dir)?;
+                let asset_id = format!("sfx_{}", &Uuid::new_v4().to_string()[..8]);
+                proj.media_assets.insert(
+                    asset_id.clone(),
+                    lumencut_scene::MediaAsset {
+                        id: asset_id.clone(),
+                        name: entry.name.clone(),
+                        source_path: entry.file_path.clone(),
+                        proxy_path: None,
+                        width: 0,
+                        height: 0,
+                        fps,
+                        duration_s: entry.duration_s,
+                        bit_depth: 16,
+                        codec: "pcm_f32le".to_string(),
+                        color_primaries: "none".to_string(),
+                        has_audio: true,
+                        is_reference: false,
+                    },
+                );
+                let start_s = (ev_t - entry.peak_offset_s).max(0.0);
+                let mut clip = Clip::new(
+                    format!("SFX:{cue_kind}"),
+                    asset_id,
+                    TimeRange::from_seconds(0.0, entry.duration_s, fps),
+                    RationalTime::from_seconds(start_s, fps),
+                    "bus_sfx",
+                );
+                clip.audio_gain_db = gain_db;
+                proj.timeline.tracks[sfx_track_idx].items.push(TimelineItem::Clip(clip));
+                inserted.push(json!({ "event": ev_type, "cue": cue_kind, "time_s": ev_t, "start_s": start_s }));
+            }
+            Ok(())
+        })?;
+        Ok(tool_ok(
+            format!("Triggered {} frame-locked tactile SFX cues on bus_sfx ({})", inserted.len(), handle.handle),
+            json!({ "inserted_count": inserted.len(), "cues": inserted, "state_handle": handle.handle }),
             None,
         ))
     }

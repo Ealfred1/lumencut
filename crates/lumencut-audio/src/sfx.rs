@@ -162,7 +162,8 @@ pub fn resolve_or_synthesize_sfx(
 }
 
 /// Native Rust 48 kHz Stereo Procedural DSP SFX Generator.
-/// Supported cues: `whoosh`, `riser`, `sub_drop`, `impact`, `camera_shutter`, `ui_pop`, `film_burn`, `glitch_hit`.
+/// Supported cues: `ui_tap_glass`, `glass_whoosh`, `electric_zap`, `power_hum_bloom`, `whip_pan_whoosh`,
+/// `whoosh`, `riser`, `sub_drop`, `impact`, `camera_shutter`, `ui_pop`, `film_burn`, `glitch_hit`.
 pub fn synthesize_procedural_sfx_stereo(cue: &str, dur_s: f64, sr: u32) -> (Vec<f32>, f64) {
     let n = (dur_s * sr as f64).round().max(128.0) as usize;
     let mut out = vec![0.0_f32; n * 2];
@@ -174,10 +175,96 @@ pub fn synthesize_procedural_sfx_stereo(cue: &str, dur_s: f64, sr: u32) -> (Vec<
 
     let mut lp_l = 0.0_f32;
     let mut lp_r = 0.0_f32;
+    let mut hp_prev = 0.0_f32;
     let mut phase = 0.0_f32;
+    let mut phase2 = 0.0_f32;
     let peak_s;
 
     match cue {
+        c if c.contains("ui_tap_glass") || c.contains("tap_glass") => {
+            // 18 ms crystalline resonant sine blip + 4 kHz transient click
+            peak_s = 0.008;
+            for i in 0..n {
+                let t = i as f32 / sr as f32;
+                let click_env = (t / 0.0015).clamp(0.0, 1.0) * (-t * 240.0).exp();
+                let body_env = (t / 0.003).clamp(0.0, 1.0) * (-t * 58.0).exp();
+                let f1 = 1320.0 + 480.0 * (-t * 95.0).exp();
+                let f2 = 4150.0;
+                phase += 2.0 * std::f32::consts::PI * f1 / sr as f32;
+                phase2 += 2.0 * std::f32::consts::PI * f2 / sr as f32;
+                let click = (phase2.sin() * 0.6 + next_noise() * 0.4) * click_env;
+                let body = (phase.sin() * 0.8 + (phase * 1.5).sin() * 0.22) * body_env;
+                let v = (body * 0.72 + click * 0.55).clamp(-0.95, 0.95);
+                out[i * 2] = v;
+                out[i * 2 + 1] = v * 0.97;
+            }
+        }
+        c if c.contains("glass_whoosh") => {
+            // Airy crystalline bandpass stereo sweep (peaks cleanly at 45% duration)
+            peak_s = dur_s * 0.45;
+            for i in 0..n {
+                let u = i as f32 / n as f32;
+                let env = (u * std::f32::consts::PI).sin().powf(1.55);
+                let cut_l = 0.04 + 0.38 * (u * std::f32::consts::PI).sin();
+                let cut_r = 0.04 + 0.34 * ((u * 0.92 + 0.04) * std::f32::consts::PI).sin();
+                let n_l = next_noise();
+                let n_r = next_noise();
+                lp_l = (1.0 - cut_l) * lp_l + cut_l * n_l;
+                lp_r = (1.0 - cut_r) * lp_r + cut_r * n_r;
+                let shimmer_f = 680.0 + 1100.0 * u;
+                phase += 2.0 * std::f32::consts::PI * shimmer_f / sr as f32;
+                let shim = phase.sin() * 0.14 * env;
+                let pan_l = (1.0 - u * 0.55).clamp(0.35, 1.0);
+                let pan_r = (0.45 + u * 0.55).clamp(0.35, 1.0);
+                out[i * 2] = (lp_l * 0.85 * env + shim) * pan_l;
+                out[i * 2 + 1] = (lp_r * 0.85 * env + shim) * pan_r;
+            }
+        }
+        c if c.contains("electric") || c.contains("zap") || c.contains("lightning") => {
+            // High-passed plasma crackle + 120 Hz sawtooth hum modulation
+            peak_s = 0.022;
+            for i in 0..n {
+                let t = i as f32 / sr as f32;
+                let u = i as f32 / n as f32;
+                let env = (t / 0.008).clamp(0.0, 1.0) * (1.0 - u).powf(0.85);
+                let n0 = next_noise();
+                let hp = n0 - hp_prev;
+                hp_prev = n0 * 0.85;
+                let burst = if (t * 36.0).sin() > -0.25 { 1.0 } else { 0.25 };
+                let saw = 2.0 * ((t * 120.0).fract()) - 1.0;
+                let arc = (hp * 0.65 * burst + saw * 0.28 * (-t * 4.5).exp()) * env;
+                let snap = (-t * 90.0).exp() * n0 * 0.75;
+                out[i * 2] = (arc + snap).clamp(-0.95, 0.95) * 0.85;
+                out[i * 2 + 1] = (arc * 0.92 + snap * 0.95).clamp(-0.95, 0.95) * 0.85;
+            }
+        }
+        c if c.contains("power_hum") || c.contains("bloom") || c.contains("saber") => {
+            // Harmonic sub swell for glowing logo / Saber aura ignition
+            peak_s = dur_s * 0.65;
+            for i in 0..n {
+                let u = i as f32 / n as f32;
+                let env = (u * std::f32::consts::PI).sin().powf(1.1);
+                let f = 62.0 + 48.0 * u;
+                phase += 2.0 * std::f32::consts::PI * f / sr as f32;
+                let hum = phase.sin() * 0.62 + (phase * 2.0).sin() * 0.24 + (phase * 3.0).sin() * 0.10;
+                let v = hum * env * 0.82;
+                out[i * 2] = v;
+                out[i * 2 + 1] = v * 0.98;
+            }
+        }
+        c if c.contains("whip") => {
+            // Fast directional air-slap whip-pan whoosh
+            peak_s = dur_s * 0.38;
+            for i in 0..n {
+                let u = i as f32 / n as f32;
+                let env = (-((u - 0.38) * 5.2).powi(2)).exp();
+                let cut = 0.08 + 0.55 * env;
+                lp_l = (1.0 - cut) * lp_l + cut * next_noise();
+                lp_r = (1.0 - cut) * lp_r + cut * next_noise();
+                out[i * 2] = lp_l * env * 0.95 * (1.1 - u * 0.5);
+                out[i * 2 + 1] = lp_r * env * 0.95 * (0.6 + u * 0.5);
+            }
+        }
         c if c.contains("riser") => {
             peak_s = dur_s * 0.92;
             for i in 0..n {

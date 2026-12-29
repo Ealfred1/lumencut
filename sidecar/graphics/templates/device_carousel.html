@@ -1,0 +1,103 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: transparent !important;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", sans-serif;
+    color: #fff;
+    padding: 36px 44px;
+    display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .top-pill {
+    align-self: center;
+    padding: 12px 26px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.16);
+    border: 1.5px solid rgba(255, 255, 255, 0.48);
+    font-size: 28px; font-weight: 500;
+    display: flex; align-items: center; gap: 12px;
+  }
+  .badge {
+    background: #1b88ff; color: #fff; padding: 4px 16px;
+    border-radius: 999px; font-weight: 700; letter-spacing: 0.03em;
+  }
+  .card {
+    flex: 1; margin-top: 22px;
+    border-radius: 34px;
+    background: rgba(240, 248, 255, 0.14);
+    border: 1.8px solid rgba(255, 255, 255, 0.45);
+    padding: 36px 40px;
+    display: flex; align-items: center; justify-content: space-between; gap: 28px;
+  }
+  .col-l { flex: 1.1; display: flex; flex-direction: column; gap: 14px; }
+  .device-name { font-size: 52px; font-weight: 600; letter-spacing: -0.03em; line-height: 1.05; }
+  .device-sub { font-size: 24px; font-weight: 500; color: rgba(220, 238, 255, 0.9); letter-spacing: 0.06em; }
+  .specs { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; font-size: 18px; color: rgba(255, 255, 255, 0.78); }
+  .progress-row { margin-top: 18px; display: flex; flex-direction: column; gap: 8px; }
+  .progress-meta { display: flex; justify-content: space-between; font-size: 16px; font-weight: 600; color: rgba(255, 255, 255, 0.9); }
+  .bar { height: 10px; border-radius: 999px; background: rgba(255, 255, 255, 0.22); overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #38bdf8, #3b82f6); width: 78%; }
+  .col-r {
+    width: 310px; height: 240px;
+    border-radius: 22px;
+    background: rgba(10, 18, 30, 0.52);
+    border: 1.5px solid rgba(255, 255, 255, 0.32);
+    padding: 18px;
+    display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .graph-title { font-size: 13px; letter-spacing: 0.08em; text-transform: uppercase; color: rgba(255,255,255,0.68); }
+</style>
+</head>
+<body>
+  <div class="top-pill"><span>Choose your</span><span class="badge">DEVICE</span></div>
+  <div class="card">
+    <div class="col-l">
+      <div class="device-name" id="devName">MacBook Pro</div>
+      <div class="device-sub" id="devSub">PROLED XDR</div>
+      <div class="specs" id="devSpecs">
+        <div>M5 Max • 40-Core Metal GPU</div>
+        <div>Tandem OLED • 2000 nits HDR</div>
+        <div>16-bit ACES 2.0 Pipeline</div>
+      </div>
+      <div class="progress-row">
+        <div class="progress-meta"><span>Export 8K Master</span><span id="pctLabel">80%</span></div>
+        <div class="bar"><div class="bar-fill" id="barFill"></div></div>
+      </div>
+    </div>
+    <div class="col-r">
+      <div class="graph-title">Speed Ramp Curve</div>
+      <svg width="272" height="146" viewBox="0 0 272 146">
+        <path d="M12 126 C 72 126, 98 18, 152 24 C 198 30, 224 114, 260 22" fill="none" stroke="#38bdf8" stroke-width="4" stroke-linecap="round"/>
+        <circle id="curveDot" cx="152" cy="24" r="7" fill="#fff" stroke="#1b88ff" stroke-width="3"/>
+        <line x1="12" y1="126" x2="260" y2="126" stroke="rgba(255,255,255,0.22)" stroke-width="1.5"/>
+        <line x1="12" y1="74" x2="260" y2="74" stroke="rgba(255,255,255,0.14)" stroke-dasharray="4 4"/>
+      </svg>
+      <div style="display:flex;justify-content:space-between;font-size:13px;color:rgba(255,255,255,0.72);">
+        <span>00:00:13:05</span><span style="color:#38bdf8;font-weight:600;">60 FPS</span>
+      </div>
+    </div>
+  </div>
+<script>
+window.__lumencutSetTime = function(t, prog, frame, params) {
+  const mode = (params && params.device) ? params.device : 'macbook';
+  if (mode === 'iphone') {
+    document.getElementById('devName').textContent = 'iPhone 18 Pro';
+    document.getElementById('devSub').textContent = 'A20 PRO • LOG 2';
+    document.getElementById('devSpecs').innerHTML = '<div>48MP ProRes RAW 120fps</div><div>LiDAR Depth + ANE Matte</div><div>Titanium Thermal Frame</div>';
+  }
+  const pct = Math.round(62 + 34 * Math.min(1, prog));
+  document.getElementById('pctLabel').textContent = pct + '%';
+  document.getElementById('barFill').style.width = pct + '%';
+  const cx = 12 + 248 * (0.2 + 0.7 * prog);
+  const cy = 74 - 46 * Math.sin(prog * Math.PI * 1.3);
+  const dot = document.getElementById('curveDot');
+  dot.setAttribute('cx', cx.toFixed(1));
+  dot.setAttribute('cy', cy.toFixed(1));
+};
+window.__lumencutSetTime(0, 0, 0, {});
+</script>
+</body>
+</html>

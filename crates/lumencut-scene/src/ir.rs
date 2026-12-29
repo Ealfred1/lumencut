@@ -437,9 +437,186 @@ pub struct PlanarOverlay {
     pub id: String,
     pub enabled: bool,
     pub track_path: String,
+    /// Accepts a single static PNG/JPG, a frame-numbered sequence directory (`frame_%04d.png`), or a video clip.
     pub replacement_media_path: String,
     pub feather: f32,
     pub opacity: f32,
+    #[serde(default)]
+    pub sequence_fps: Option<f64>,
+}
+
+/// GPU multi-track compositing blend modes (`composite_layer.wgsl`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Screen,
+    Add,
+    Multiply,
+    Overlay,
+}
+
+impl BlendMode {
+    pub fn as_u32(self) -> u32 {
+        match self {
+            Self::Normal => 0,
+            Self::Screen => 1,
+            Self::Add => 2,
+            Self::Multiply => 3,
+            Self::Overlay => 4,
+        }
+    }
+}
+
+/// Single keyframe for a 2.5D/3D AR or UI layer (`layer_3d.wgsl`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Transform3DKeyframe {
+    pub time_s: f64,
+    /// Horizontal offset in NDC `[-1..1]` (`0` = center)
+    pub x: f32,
+    /// Vertical offset in NDC `[-1..1]` (`0` = center)
+    pub y: f32,
+    /// Camera-space depth offset (`0` = focal plane, `> 0` farther away, `< 0` closer)
+    pub z: f32,
+    pub rx_deg: f32,
+    pub ry_deg: f32,
+    pub rz_deg: f32,
+    pub sx: f32,
+    pub sy: f32,
+    pub opacity: f32,
+}
+
+impl Default for Transform3DKeyframe {
+    fn default() -> Self {
+        Self {
+            time_s: 0.0,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            rx_deg: 0.0,
+            ry_deg: 0.0,
+            rz_deg: 0.0,
+            sx: 0.55,
+            sy: 0.55,
+            opacity: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Layer3DTransform {
+    pub enabled: bool,
+    pub fov_deg: f32,
+    pub frosted_glass: bool,
+    /// RGBA glass tint (e.g. `[0.78, 0.88, 1.0, 0.18]` for Apple visionOS glass)
+    pub glass_tint: [f32; 4],
+    pub glass_radius_px: f32,
+    pub refraction_px: f32,
+    pub motion_blur_shutter: f32,
+    pub keyframes: Vec<Transform3DKeyframe>,
+}
+
+impl Default for Layer3DTransform {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            fov_deg: 50.0,
+            frosted_glass: false,
+            glass_tint: [0.82, 0.90, 1.0, 0.18],
+            glass_radius_px: 28.0,
+            refraction_px: 1.5,
+            motion_blur_shutter: 0.5,
+            keyframes: vec![Transform3DKeyframe::default()],
+        }
+    }
+}
+
+impl Layer3DTransform {
+    pub fn sample(&self, local_t_s: f64) -> Transform3DKeyframe {
+        if self.keyframes.is_empty() {
+            return Transform3DKeyframe::default();
+        }
+        if self.keyframes.len() == 1 || local_t_s <= self.keyframes[0].time_s {
+            return self.keyframes[0];
+        }
+        let last = *self.keyframes.last().unwrap();
+        if local_t_s >= last.time_s {
+            return last;
+        }
+        for w in self.keyframes.windows(2) {
+            let a = w[0];
+            let b = w[1];
+            if local_t_s >= a.time_s && local_t_s <= b.time_s {
+                let u = ((local_t_s - a.time_s) / (b.time_s - a.time_s).max(1e-6)).clamp(0.0, 1.0) as f32;
+                let s = u * u * (3.0 - 2.0 * u);
+                let lerp = |p: f32, q: f32| p + (q - p) * s;
+                return Transform3DKeyframe {
+                    time_s: local_t_s,
+                    x: lerp(a.x, b.x),
+                    y: lerp(a.y, b.y),
+                    z: lerp(a.z, b.z),
+                    rx_deg: lerp(a.rx_deg, b.rx_deg),
+                    ry_deg: lerp(a.ry_deg, b.ry_deg),
+                    rz_deg: lerp(a.rz_deg, b.rz_deg),
+                    sx: lerp(a.sx, b.sx),
+                    sy: lerp(a.sy, b.sy),
+                    opacity: lerp(a.opacity, b.opacity),
+                };
+            }
+        }
+        last
+    }
+}
+
+/// Ordered multi-track compositing layer (`V1..Vn`, 3D frosted HUD sequences, foreground hand occluders, double-exposure B-roll).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoLayerSpec {
+    pub id: String,
+    pub track_index: i32,
+    pub z_index: i32,
+    /// Path to video file, static PNG/JPG, or directory containing `frame_%04d.png`.
+    pub media_path: String,
+    pub in_s: f64,
+    pub out_s: f64,
+    #[serde(default)]
+    pub blend_mode: BlendMode,
+    pub opacity: f32,
+    #[serde(default)]
+    pub matte_path: Option<String>,
+    #[serde(default)]
+    pub invert_matte: bool,
+    /// 4–8 px edge light-wrap bleeding background onto foreground matte edge (0.0..1.0).
+    #[serde(default)]
+    pub light_wrap_strength: f32,
+    #[serde(default)]
+    pub transform_3d: Option<Layer3DTransform>,
+}
+
+/// Pro VFX & AR GPU shader effects (`v1.4.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArShaderFxKind {
+    SaberOutline,
+    FractalLightning,
+    RadialZoomBlur,
+    EmissiveBloom,
+    PupilGlow,
+    TimelineTunnel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArShaderFxSpec {
+    pub id: String,
+    pub enabled: bool,
+    pub target_id: String,
+    pub kind: ArShaderFxKind,
+    pub in_s: f64,
+    pub out_s: f64,
+    #[serde(default)]
+    pub params: serde_json::Value,
+    #[serde(default)]
+    pub bindings: serde_json::Value,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -809,6 +986,10 @@ pub struct Project {
     pub audio_buses: HashMap<String, AudioBus>,
     pub semantic_index: SemanticIndex,
     pub style_blueprints: HashMap<String, crate::style_blueprint::StyleBlueprint>,
+    #[serde(default)]
+    pub video_layers: Vec<VideoLayerSpec>,
+    #[serde(default)]
+    pub ar_shader_fx: Vec<ArShaderFxSpec>,
 }
 
 impl Project {
@@ -852,6 +1033,8 @@ impl Project {
             audio_buses,
             semantic_index: SemanticIndex::default(),
             style_blueprints: HashMap::new(),
+            video_layers: Vec::new(),
+            ar_shader_fx: Vec::new(),
         }
     }
 

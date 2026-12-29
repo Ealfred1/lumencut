@@ -24,7 +24,9 @@ pub use timeline_renderer::{
     TimelineStageTimings,
 };
 pub use vision_matte::{
-    ensure_vision_matte_binary, generate_image_person_mask, generate_video_person_mask,
+    detect_hand_and_face_landmarks, ensure_vision_landmarks_binary, ensure_vision_matte_binary,
+    extract_foreground_matte, extract_image_foreground_matte, generate_image_person_mask,
+    generate_video_person_mask,
 };
 
 #[cfg(test)]
@@ -446,5 +448,146 @@ mod tests {
         let p_bot = out_styled.image.get_pixel(64, 110);
         assert!(p_bot[0] > p_in[0] + 35, "Warm 3D LUT + bottom bilateral boost should lift red strongly: {:?}", p_bot);
         assert!(p_bot[0] > p_bot[2] + 30, "Warm 3D LUT should shift R > B: {:?}", p_bot);
+    }
+
+    #[test]
+    fn v140_metal_composite_blend_modes_and_edge_light_wrap() {
+        let gpu = GpuRenderer::new_headless().expect("Metal GPU adapter required");
+        let bg = RgbaImage::from_pixel(128, 128, Rgba([40, 120, 220, 255]));
+        let fg = RgbaImage::from_pixel(128, 128, Rgba([20, 20, 20, 255]));
+        let mut matte = RgbaImage::from_pixel(128, 128, Rgba([0, 0, 0, 255]));
+        for y in 32..96 {
+            for x in 32..96 {
+                matte.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+            }
+        }
+        // Normal with light-wrap bleeds bright blue background onto dark foreground edge (x=33)
+        let wrapped = gpu
+            .apply_composite_layer(&bg, &fg, Some(&matte), lumencut_scene::BlendMode::Normal, 1.0, false, 0.85)
+            .unwrap();
+        let edge_px = wrapped.get_pixel(33, 64);
+        let core_px = wrapped.get_pixel(64, 64);
+        assert!(edge_px[2] > core_px[2] + 25, "Edge light-wrap must bleed blue bg onto matte rim: edge={:?} core={:?}", edge_px, core_px);
+
+        // Screen & Add blend modes brighten dark base cleanly
+        let dark = RgbaImage::from_pixel(128, 128, Rgba([50, 50, 50, 255]));
+        let glow = RgbaImage::from_pixel(128, 128, Rgba([120, 80, 40, 255]));
+        let screened = gpu.apply_composite_layer(&dark, &glow, None, lumencut_scene::BlendMode::Screen, 1.0, false, 0.0).unwrap();
+        let added = gpu.apply_composite_layer(&dark, &glow, None, lumencut_scene::BlendMode::Add, 1.0, false, 0.0).unwrap();
+        assert!(screened.get_pixel(64, 64)[0] > 120 && added.get_pixel(64, 64)[0] > 155);
+    }
+
+    #[test]
+    fn v140_metal_layer_3d_frosted_glass_and_velocity_blur() {
+        let gpu = GpuRenderer::new_headless().expect("Metal GPU adapter required");
+        // High-frequency striped background so frosted Dual-Kawase blur visibly smooths it
+        let mut bg = RgbaImage::new(160, 120);
+        for y in 0..120 {
+            for x in 0..160 {
+                let c = if ((x / 4) + (y / 4)) % 2 == 0 { 220 } else { 30 };
+                bg.put_pixel(x, y, Rgba([c, c / 2, 40, 255]));
+            }
+        }
+        let ui = RgbaImage::from_pixel(128, 96, Rgba([255, 255, 255, 0])); // transparent interior -> pure frosted glass!
+        let h_curr = lumencut_scene::compute_plane_inv_homography_3x3(0.0, 0.0, 0.0, 25.0, -10.0, 0.0, 0.55, 0.55, 50.0, 160.0 / 120.0);
+        let h_prev = lumencut_scene::compute_plane_inv_homography_3x3(-0.15, 0.0, 0.0, 25.0, -10.0, 0.0, 0.55, 0.55, 50.0, 160.0 / 120.0);
+        let out = gpu
+            .apply_layer_3d(&bg, &ui, h_curr, h_prev, 1.0, true, [0.75, 0.88, 1.0, 0.25], 0.06, 1.5, 0.6, lumencut_scene::BlendMode::Normal)
+            .unwrap();
+        // Inside frosted glass slab (center), blue tint + blur must raise blue channel well above raw stripe bg (40)
+        assert!(out.get_pixel(80, 60)[2] > 70, "Frosted glass must tint & blur live bg: {:?}", out.get_pixel(80, 60));
+    }
+
+    #[test]
+    fn v140_metal_jfa_saber_outline_glow_and_particles() {
+        let gpu = GpuRenderer::new_headless().expect("Metal GPU adapter required");
+        let bg = RgbaImage::from_pixel(160, 160, Rgba([15, 18, 24, 255]));
+        let mut mask = RgbaImage::from_pixel(160, 160, Rgba([0, 0, 0, 255]));
+        for y in 48..112 {
+            for x in 48..112 {
+                mask.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+            }
+        }
+        let out = gpu.apply_saber_outline(&bg, &mask, 0.5, 3.0, 24.0, 2.0, 0.8, [0.08, 0.78, 1.0]).unwrap();
+        let on_contour = out.get_pixel(48, 80);
+        let far_away = out.get_pixel(4, 4);
+        assert!(on_contour[2] > far_away[2] + 120, "Saber JFA neon contour must glow brightly on boundary: edge={:?} far={:?}", on_contour, far_away);
+    }
+
+    #[test]
+    fn v140_metal_screen_clipped_fractal_lightning_and_spill() {
+        let gpu = GpuRenderer::new_headless().expect("Metal GPU adapter required");
+        let bg = RgbaImage::from_pixel(160, 120, Rgba([18, 20, 26, 255]));
+        // Clip lightning strictly inside center screen quad [0.25..0.75]^2
+        let clip_h = [2.0, 0.0, -0.5, 0.0, 2.0, -0.5, 0.0, 0.0, 1.0];
+        let out = gpu
+            .apply_fractal_lightning(&bg, [0.5, 0.5], &[[0.5, 0.25], [0.5, 0.75]], 0.3, 2.0, Some(clip_h), 0.7, 0.22, [0.22, 0.74, 1.0])
+            .unwrap();
+        let tip = out.get_pixel(80, 60);
+        let corner = out.get_pixel(4, 4);
+        assert!(tip[2] > 200 && corner[2] < 80, "Lightning origin must ignite brightly while corner stays clean: tip={:?} corner={:?}", tip, corner);
+    }
+
+    #[test]
+    fn v140_metal_bloom_pupil_glow_radial_blur_and_timeline_tunnel() {
+        let gpu = GpuRenderer::new_headless().expect("Metal GPU adapter required");
+        let face = RgbaImage::from_pixel(160, 120, Rgba([110, 82, 65, 255]));
+        let glow_eyes = gpu
+            .apply_emissive_bloom_and_pupils(&face, 0.9, 1.1, Some(([0.40, 0.45], [0.60, 0.45], 0.025, 4.0)), 0.95, [1.0, 1.0, 1.0])
+            .unwrap();
+        let lp = glow_eyes.get_pixel(64, 54);
+        let cheek = glow_eyes.get_pixel(80, 95);
+        assert!(lp[0] > 235 && lp[1] > 235 && lp[2] > 235, "Pupil glow must burn pure white: {:?}", lp);
+        assert!((cheek[0] as i32 - cheek[2] as i32).abs() <= 12, "B&W face flash should desaturate cheek: {:?}", cheek);
+
+        let tunnel = gpu.render_timeline_tunnel(160, 120, None, 1.2, 6.0, 1.1, [0.18, 0.72, 1.0]).unwrap();
+        let rzb = gpu.apply_radial_zoom_blur(&tunnel, [0.5, 0.5], 0.18, 0.03, 0.1).unwrap();
+        assert_eq!(rzb.dimensions(), (160, 120));
+        let mean_luma: f32 = rzb.pixels().map(|p| (p[0] as f32 + p[1] as f32 + p[2] as f32) / 3.0).sum::<f32>() / (160.0 * 120.0);
+        assert!(mean_luma > 15.0, "3D timeline tunnel + radial zoom blur must render non-black geometry: mean={mean_luma}");
+    }
+
+    #[test]
+    fn v140_metal_frosted_glass_and_stacked_vfx_perf_gate() {
+        let gpu = GpuRenderer::new_headless().expect("Metal GPU adapter required");
+        let w = 960u32;
+        let h = 540u32;
+        let bg = RgbaImage::from_pixel(w, h, Rgba([40, 35, 30, 255]));
+        let ui = RgbaImage::from_pixel(640, 360, Rgba([180, 220, 255, 160]));
+        let mut mask = RgbaImage::from_pixel(w, h, Rgba([0, 0, 0, 255]));
+        for y in 120..420 {
+            for x in 320..640 {
+                mask.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+            }
+        }
+        let h_curr = lumencut_scene::compute_plane_inv_homography_3x3(0.0, 0.0, 0.0, 30.0, 0.0, 0.0, 0.7, 0.6, 50.0, 16.0 / 9.0);
+        // Warm up GPU pool
+        let _ = gpu.apply_layer_3d(&bg, &ui, h_curr, h_curr, 1.0, true, [0.8, 0.9, 1.0, 0.2], 0.05, 1.5, 0.5, lumencut_scene::BlendMode::Normal).unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..5 {
+            let _ = gpu.apply_layer_3d(&bg, &ui, h_curr, h_curr, 1.0, true, [0.8, 0.9, 1.0, 0.2], 0.05, 1.5, 0.5, lumencut_scene::BlendMode::Normal).unwrap();
+        }
+        let frosted_ms = t0.elapsed().as_secs_f64() * 1000.0 / 5.0;
+
+        let t1 = std::time::Instant::now();
+        let s1 = gpu.apply_saber_outline(&bg, &mask, 0.5, 3.0, 28.0, 1.8, 0.85, [0.08, 0.78, 1.0]).unwrap();
+        let s2 = gpu.apply_fractal_lightning(&s1, [0.5, 0.5], &[[0.5, 0.15], [0.5, 0.85]], 0.5, 1.6, None, 0.8, 0.25, [0.22, 0.74, 1.0]).unwrap();
+        let _s3 = gpu.apply_emissive_bloom_and_pupils(&s2, 0.85, 1.1, None, 0.0, [1.0, 1.0, 1.0]).unwrap();
+        let stacked_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!("V140_METAL_PERF_960x540: frosted_3d_hud_ms={frosted_ms:.2} stacked_saber_lightning_bloom_ms={stacked_ms:.2}");
+        assert!(frosted_ms < 60.0 && stacked_ms < 120.0, "Unexpected Metal stall: frosted={frosted_ms:.2}ms stacked={stacked_ms:.2}ms");
+    }
+
+    #[test]
+    fn v140_metal_planar_warp_accepts_animated_sequence_frames() {
+        let gpu = GpuRenderer::new_headless().expect("Metal GPU adapter required");
+        let base = RgbaImage::from_pixel(128, 128, Rgba([20, 22, 26, 255]));
+        let f0 = RgbaImage::from_pixel(64, 64, Rgba([240, 40, 40, 255]));
+        let f1 = RgbaImage::from_pixel(64, 64, Rgba([40, 240, 90, 255]));
+        let inv_h = [2.0, 0.0, -0.5, 0.0, 2.0, -0.5, 0.0, 0.0, 1.0];
+        let o0 = gpu.apply_planar_warp(&base, &f0, inv_h, 1.0, 0.01).unwrap();
+        let o1 = gpu.apply_planar_warp(&base, &f1, inv_h, 1.0, 0.01).unwrap();
+        assert!(o0.get_pixel(64, 64)[0] > 200 && o1.get_pixel(64, 64)[1] > 200);
     }
 }

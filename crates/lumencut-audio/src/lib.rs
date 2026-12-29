@@ -271,4 +271,22 @@ mod tests {
             "attenuation_limit_db=40dB must suppress noise much harder than 6dB: rms_40db={rms_40db:.4} vs rms_6db={rms_6db:.4}"
         );
     }
+
+    #[test]
+    fn v140_tactile_foley_sfx_generators_produce_clean_non_clipping_transients() {
+        for (cue, dur) in [
+            ("ui_tap_glass", 0.22),
+            ("glass_whoosh", 0.45),
+            ("electric_zap", 0.75),
+            ("power_hum_bloom", 0.90),
+            ("whip_pan_whoosh", 0.40),
+        ] {
+            let (samples, peak_s) = synthesize_procedural_sfx_stereo(cue, dur, 48_000);
+            assert!(samples.len() > 2000 && peak_s >= 0.0 && peak_s <= dur);
+            let max_abs = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+            let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+            assert!(max_abs > 0.20 && max_abs <= 0.98, "{cue} peak out of range: {max_abs}");
+            assert!(rms > 0.02, "{cue} RMS too quiet: {rms}");
+        }
+    }
 }

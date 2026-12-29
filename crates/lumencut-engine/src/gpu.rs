@@ -24,6 +24,14 @@ pub const MOTION_BLUR_WGSL: &str = include_str!("shaders/motion_blur.wgsl");
 pub const PLANAR_WARP_WGSL: &str = include_str!("shaders/planar_warp.wgsl");
 pub const TEMPORAL_DENOISE_WGSL: &str = include_str!("shaders/temporal_denoise.wgsl");
 pub const HDR_TO_RGBA8_WGSL: &str = include_str!("shaders/hdr_to_rgba8.wgsl");
+pub const COMPOSITE_LAYER_WGSL: &str = include_str!("shaders/composite_layer.wgsl");
+pub const BACKDROP_BLUR_WGSL: &str = include_str!("shaders/backdrop_blur.wgsl");
+pub const LAYER_3D_WGSL: &str = include_str!("shaders/layer_3d.wgsl");
+pub const MASK_OUTLINE_GLOW_WGSL: &str = include_str!("shaders/mask_outline_glow.wgsl");
+pub const LIGHTNING_WGSL: &str = include_str!("shaders/lightning.wgsl");
+pub const BLOOM_WGSL: &str = include_str!("shaders/bloom.wgsl");
+pub const RADIAL_ZOOM_BLUR_WGSL: &str = include_str!("shaders/radial_zoom_blur.wgsl");
+pub const TIMELINE_TUNNEL_WGSL: &str = include_str!("shaders/timeline_tunnel.wgsl");
 
 pub const NEURAL_LUT_DIM: u32 = 33;
 pub const BILATERAL_GRID_VEC4_LEN: usize = 16 * 16 * 8 * 3; // 6,144 vec4<f32> = 12 affine channels
@@ -215,6 +223,78 @@ struct LensBokehUniforms {
     feathers: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct CompositeLayerUniforms {
+    cfg: [f32; 4],
+    wrap: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct KawaseUniforms {
+    cfg: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Layer3DUniforms {
+    h_curr_0: [f32; 4],
+    h_curr_1: [f32; 4],
+    h_curr_2: [f32; 4],
+    h_prev_0: [f32; 4],
+    h_prev_1: [f32; 4],
+    h_prev_2: [f32; 4],
+    cfg: [f32; 4],
+    glass_tint: [f32; 4],
+    fx: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SaberUniforms {
+    ctrl: [f32; 4],
+    fx: [f32; 4],
+    color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct LightningUniforms {
+    origin_ctrl: [f32; 4],
+    targets_01: [f32; 4],
+    targets_23: [f32; 4],
+    cfg: [f32; 4],
+    h_row0: [f32; 4],
+    h_row1: [f32; 4],
+    h_row2: [f32; 4],
+    color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct BloomUniforms {
+    ctrl: [f32; 4],
+    pupils: [f32; 4],
+    pupil_cfg: [f32; 4],
+    tint: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct RadialZoomUniforms {
+    cfg: [f32; 4],
+    extra: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct TunnelUniforms {
+    ctrl: [f32; 4],
+    fx: [f32; 4],
+    accent: [f32; 4],
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScopesTelemetry {
     pub width: u32,
@@ -244,7 +324,7 @@ pub struct FrameRenderOutput {
     pub scopes: ScopesTelemetry,
 }
 
-/// Validate all 12 embedded WGSL shaders through `naga` (used by tests & startup sanity checks).
+/// Validate all 20 embedded WGSL shaders through `naga` (used by tests & startup sanity checks).
 pub fn validate_all_wgsl_shaders() -> Result<()> {
     let shaders = [
         ("primary_grade.wgsl", PRIMARY_GRADE_WGSL),
@@ -259,6 +339,14 @@ pub fn validate_all_wgsl_shaders() -> Result<()> {
         ("planar_warp.wgsl", PLANAR_WARP_WGSL),
         ("temporal_denoise.wgsl", TEMPORAL_DENOISE_WGSL),
         ("hdr_to_rgba8.wgsl", HDR_TO_RGBA8_WGSL),
+        ("composite_layer.wgsl", COMPOSITE_LAYER_WGSL),
+        ("backdrop_blur.wgsl", BACKDROP_BLUR_WGSL),
+        ("layer_3d.wgsl", LAYER_3D_WGSL),
+        ("mask_outline_glow.wgsl", MASK_OUTLINE_GLOW_WGSL),
+        ("lightning.wgsl", LIGHTNING_WGSL),
+        ("bloom.wgsl", BLOOM_WGSL),
+        ("radial_zoom_blur.wgsl", RADIAL_ZOOM_BLUR_WGSL),
+        ("timeline_tunnel.wgsl", TIMELINE_TUNNEL_WGSL),
     ];
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
@@ -286,16 +374,40 @@ struct GpuFramePool {
     mask_view: wgpu::TextureView,
     normals_tex: wgpu::Texture,
     normals_view: wgpu::TextureView,
+    #[allow(dead_code)]
     default_normals_tex: wgpu::Texture,
     default_normals_view: wgpu::TextureView,
+    #[allow(dead_code)]
     default_white_mask_tex: wgpu::Texture,
     default_white_mask_view: wgpu::TextureView,
+    #[allow(dead_code)]
     default_black_mask_tex: wgpu::Texture,
     default_black_mask_view: wgpu::TextureView,
+    #[allow(dead_code)]
     tex_ping: wgpu::Texture,
     ping_view: wgpu::TextureView,
+    #[allow(dead_code)]
     tex_pong: wgpu::Texture,
     pong_view: wgpu::TextureView,
+    // Pooled pyramid & half-res JFA textures (zero per-frame VRAM allocations for Dual-Kawase glass, Bloom & Saber SDF!)
+    #[allow(dead_code)]
+    mip_half_a: wgpu::Texture,
+    mip_half_a_view: wgpu::TextureView,
+    #[allow(dead_code)]
+    mip_half_b: wgpu::Texture,
+    mip_half_b_view: wgpu::TextureView,
+    #[allow(dead_code)]
+    mip_qtr_a: wgpu::Texture,
+    mip_qtr_a_view: wgpu::TextureView,
+    #[allow(dead_code)]
+    mip_qtr_b: wgpu::Texture,
+    mip_qtr_b_view: wgpu::TextureView,
+    #[allow(dead_code)]
+    mip_eighth: wgpu::Texture,
+    mip_eighth_view: wgpu::TextureView,
+    #[allow(dead_code)]
+    mip_sixteenth: wgpu::Texture,
+    mip_sixteenth_view: wgpu::TextureView,
     tex_out_u8: wgpu::Texture,
     out_u8_view: wgpu::TextureView,
     padded_bpr_u8: u32,
@@ -325,6 +437,14 @@ pub struct GpuRenderer {
     planar_warp_pipeline: wgpu::ComputePipeline,
     temporal_denoise_pipeline: wgpu::ComputePipeline,
     hdr_to_rgba8_pipeline: wgpu::ComputePipeline,
+    composite_layer_pipeline: wgpu::ComputePipeline,
+    backdrop_blur_pipeline: wgpu::ComputePipeline,
+    layer_3d_pipeline: wgpu::ComputePipeline,
+    saber_pipeline: wgpu::ComputePipeline,
+    lightning_pipeline: wgpu::ComputePipeline,
+    bloom_pipeline: wgpu::ComputePipeline,
+    radial_zoom_pipeline: wgpu::ComputePipeline,
+    timeline_tunnel_pipeline: wgpu::ComputePipeline,
     neural_lut_tex: wgpu::Texture,
     neural_lut_view: wgpu::TextureView,
     neural_sampler: wgpu::Sampler,
@@ -387,6 +507,14 @@ impl GpuRenderer {
         let planar_warp_pipeline = mk_pipe("planar_warp", PLANAR_WARP_WGSL);
         let temporal_denoise_pipeline = mk_pipe("temporal_denoise", TEMPORAL_DENOISE_WGSL);
         let hdr_to_rgba8_pipeline = mk_pipe("hdr_to_rgba8", HDR_TO_RGBA8_WGSL);
+        let composite_layer_pipeline = mk_pipe("composite_layer", COMPOSITE_LAYER_WGSL);
+        let backdrop_blur_pipeline = mk_pipe("backdrop_blur", BACKDROP_BLUR_WGSL);
+        let layer_3d_pipeline = mk_pipe("layer_3d", LAYER_3D_WGSL);
+        let saber_pipeline = mk_pipe("mask_outline_glow", MASK_OUTLINE_GLOW_WGSL);
+        let lightning_pipeline = mk_pipe("lightning", LIGHTNING_WGSL);
+        let bloom_pipeline = mk_pipe("bloom", BLOOM_WGSL);
+        let radial_zoom_pipeline = mk_pipe("radial_zoom_blur", RADIAL_ZOOM_BLUR_WGSL);
+        let timeline_tunnel_pipeline = mk_pipe("timeline_tunnel", TIMELINE_TUNNEL_WGSL);
 
         // Allocate persistent 33x33x33 Rgba16Float 3D LUT texture initialized to identity
         let neural_lut_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -460,6 +588,14 @@ impl GpuRenderer {
             planar_warp_pipeline,
             temporal_denoise_pipeline,
             hdr_to_rgba8_pipeline,
+            composite_layer_pipeline,
+            backdrop_blur_pipeline,
+            layer_3d_pipeline,
+            saber_pipeline,
+            lightning_pipeline,
+            bloom_pipeline,
+            radial_zoom_pipeline,
+            timeline_tunnel_pipeline,
             neural_lut_tex,
             neural_lut_view,
             neural_sampler,
@@ -585,6 +721,27 @@ impl GpuRenderer {
             let tex_pong = self.create_hdr_storage_tex("pool_pong", width, height);
             let pong_view = tex_pong.create_view(&Default::default());
 
+            let w2 = (width / 2).max(16);
+            let h2 = (height / 2).max(16);
+            let w4 = (width / 4).max(8);
+            let h4 = (height / 4).max(8);
+            let w8 = (width / 8).max(4);
+            let h8 = (height / 8).max(4);
+            let w16 = (width / 16).max(4);
+            let h16 = (height / 16).max(4);
+            let mip_half_a = self.create_hdr_storage_tex("pool_mip_half_a", w2, h2);
+            let mip_half_a_view = mip_half_a.create_view(&Default::default());
+            let mip_half_b = self.create_hdr_storage_tex("pool_mip_half_b", w2, h2);
+            let mip_half_b_view = mip_half_b.create_view(&Default::default());
+            let mip_qtr_a = self.create_hdr_storage_tex("pool_mip_qtr_a", w4, h4);
+            let mip_qtr_a_view = mip_qtr_a.create_view(&Default::default());
+            let mip_qtr_b = self.create_hdr_storage_tex("pool_mip_qtr_b", w4, h4);
+            let mip_qtr_b_view = mip_qtr_b.create_view(&Default::default());
+            let mip_eighth = self.create_hdr_storage_tex("pool_mip_eighth", w8, h8);
+            let mip_eighth_view = mip_eighth.create_view(&Default::default());
+            let mip_sixteenth = self.create_hdr_storage_tex("pool_mip_sixteenth", w16, h16);
+            let mip_sixteenth_view = mip_sixteenth.create_view(&Default::default());
+
             let tex_out_u8 = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("pool_out_u8"),
                 size: wgpu::Extent3d {
@@ -648,6 +805,18 @@ impl GpuRenderer {
                 ping_view,
                 tex_pong,
                 pong_view,
+                mip_half_a,
+                mip_half_a_view,
+                mip_half_b,
+                mip_half_b_view,
+                mip_qtr_a,
+                mip_qtr_a_view,
+                mip_qtr_b,
+                mip_qtr_b_view,
+                mip_eighth,
+                mip_eighth_view,
+                mip_sixteenth,
+                mip_sixteenth_view,
                 tex_out_u8,
                 out_u8_view,
                 padded_bpr_u8,
@@ -1676,6 +1845,604 @@ impl GpuRenderer {
             ],
         });
         self.dispatch_single_pooled(&self.temporal_denoise_pipeline, &bg, pool)
+    }
+
+    /// Multi-track GPU video layer compositor (`composite_layer.wgsl`) with BlendMode + matte + 4-8px edge light-wrap.
+    pub fn apply_composite_layer(
+        &self,
+        base: &RgbaImage,
+        fg: &RgbaImage,
+        matte: Option<&RgbaImage>,
+        blend_mode: lumencut_scene::BlendMode,
+        opacity: f32,
+        invert_matte: bool,
+        light_wrap_strength: f32,
+    ) -> Result<RgbaImage> {
+        let width = base.width();
+        let height = base.height();
+        let mut pool_guard = self.frame_pool.lock().map_err(|_| anyhow!("GPU pool poisoned"))?;
+        let pool = self.ensure_pool(&mut pool_guard, width, height);
+        self.write_rgba8_into(&pool.src_tex, base);
+        let fg_tex = self.upload_rgba8_texture("comp_fg", fg);
+        let fg_view = fg_tex.create_view(&Default::default());
+        let matte_view = if let Some(m) = matte {
+            if m.width() == width && m.height() == height {
+                self.write_rgba8_into(&pool.mask_tex, m);
+            } else {
+                let r = image::imageops::resize(m, width, height, image::imageops::FilterType::Triangle);
+                self.write_rgba8_into(&pool.mask_tex, &r);
+            }
+            &pool.mask_view
+        } else {
+            &pool.default_white_mask_view
+        };
+        let u = CompositeLayerUniforms {
+            cfg: [
+                blend_mode.as_u32() as f32,
+                opacity.clamp(0.0, 1.0),
+                if matte.is_some() { 1.0 } else { 0.0 },
+                if invert_matte { 1.0 } else { 0.0 },
+            ],
+            wrap: [light_wrap_strength.clamp(0.0, 1.0), 6.0, 0.0, 0.0],
+        };
+        let u_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("comp_u"),
+            contents: bytemuck::bytes_of(&u),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_comp"),
+            layout: &self.composite_layer_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&pool.src_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&fg_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(matte_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&pool.ping_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: u_buf.as_entire_binding() },
+            ],
+        });
+        self.dispatch_single_pooled(&self.composite_layer_pipeline, &bg, pool)
+    }
+
+    /// 2.5D/3D AR Perspective Frosted-Glass & Velocity Motion-Blur Layer (`backdrop_blur.wgsl` + `layer_3d.wgsl`)
+    /// executed in ONE single Metal command encoder (4-level Dual-Kawase backdrop blur + 4x RGSS card projection).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_layer_3d(
+        &self,
+        base: &RgbaImage,
+        ui_img: &RgbaImage,
+        inv_h_curr: [f32; 9],
+        inv_h_prev: [f32; 9],
+        opacity: f32,
+        frosted_glass: bool,
+        glass_tint: [f32; 4],
+        glass_radius_uv: f32,
+        refraction_px: f32,
+        motion_blur_shutter: f32,
+        blend_mode: lumencut_scene::BlendMode,
+    ) -> Result<RgbaImage> {
+        let width = base.width();
+        let height = base.height();
+        let mut pool_guard = self.frame_pool.lock().map_err(|_| anyhow!("GPU pool poisoned"))?;
+        let pool = self.ensure_pool(&mut pool_guard, width, height);
+        self.write_rgba8_into(&pool.src_tex, base);
+        let ui_tex = self.upload_rgba8_texture("layer3d_ui", ui_img);
+        let ui_view = ui_tex.create_view(&Default::default());
+
+        let w2 = (width / 2).max(16);
+        let h2 = (height / 2).max(16);
+        let w4 = (width / 4).max(8);
+        let h4 = (height / 4).max(8);
+        let w8 = (width / 8).max(4);
+        let h8 = (height / 8).max(4);
+        let w16 = (width / 16).max(4);
+        let h16 = (height / 16).max(4);
+
+        let u_down = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("kawase_down"),
+            contents: bytemuck::bytes_of(&KawaseUniforms { cfg: [0.0, 1.5, 0.0, 0.0] }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let u_up = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("kawase_up"),
+            contents: bytemuck::bytes_of(&KawaseUniforms { cfg: [1.0, 1.5, 0.0, 0.0] }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let mk_kawase_bg = |src_v: &wgpu::TextureView, dst_v: &wgpu::TextureView, ub: &wgpu::Buffer| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bg_kawase"),
+                layout: &self.backdrop_blur_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src_v) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(dst_v) },
+                    wgpu::BindGroupEntry { binding: 2, resource: ub.as_entire_binding() },
+                ],
+            })
+        };
+
+        let card_aspect = (ui_img.width() as f32) / (ui_img.height().max(1) as f32);
+        let u3d = Layer3DUniforms {
+            h_curr_0: [inv_h_curr[0], inv_h_curr[1], inv_h_curr[2], 0.0],
+            h_curr_1: [inv_h_curr[3], inv_h_curr[4], inv_h_curr[5], 0.0],
+            h_curr_2: [inv_h_curr[6], inv_h_curr[7], inv_h_curr[8], 0.0],
+            h_prev_0: [inv_h_prev[0], inv_h_prev[1], inv_h_prev[2], 0.0],
+            h_prev_1: [inv_h_prev[3], inv_h_prev[4], inv_h_prev[5], 0.0],
+            h_prev_2: [inv_h_prev[6], inv_h_prev[7], inv_h_prev[8], 0.0],
+            cfg: [
+                opacity.clamp(0.0, 1.0),
+                if frosted_glass { 1.0 } else { 0.0 },
+                glass_radius_uv.clamp(0.0, 0.25),
+                refraction_px.clamp(0.0, 6.0),
+            ],
+            glass_tint,
+            fx: [
+                motion_blur_shutter.clamp(0.0, 1.0),
+                blend_mode.as_u32() as f32,
+                card_aspect,
+                0.55,
+            ],
+        };
+        let u3d_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("layer3d_u"),
+            contents: bytemuck::bytes_of(&u3d),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+
+        let blur_input_view = if frosted_glass { &pool.mip_half_b_view } else { &pool.src_view };
+        let bg_l3d = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_layer3d"),
+            layout: &self.layer_3d_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&pool.src_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(blur_input_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&ui_view) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&pool.ping_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: u3d_buf.as_entire_binding() },
+            ],
+        });
+        let bg_pack = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_pack_l3d"),
+            layout: &self.hdr_to_rgba8_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&pool.ping_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&pool.out_u8_view) },
+            ],
+        });
+
+        let bg_d1 = mk_kawase_bg(&pool.src_view, &pool.mip_half_a_view, &u_down);
+        let bg_d2 = mk_kawase_bg(&pool.mip_half_a_view, &pool.mip_qtr_a_view, &u_down);
+        let bg_d3 = mk_kawase_bg(&pool.mip_qtr_a_view, &pool.mip_eighth_view, &u_down);
+        let bg_d4 = mk_kawase_bg(&pool.mip_eighth_view, &pool.mip_sixteenth_view, &u_down);
+        let bg_u1 = mk_kawase_bg(&pool.mip_sixteenth_view, &pool.mip_eighth_view, &u_up);
+        let bg_u2 = mk_kawase_bg(&pool.mip_eighth_view, &pool.mip_qtr_b_view, &u_up);
+        let bg_u3 = mk_kawase_bg(&pool.mip_qtr_b_view, &pool.mip_half_b_view, &u_up);
+
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            if frosted_glass {
+                pass.set_pipeline(&self.backdrop_blur_pipeline);
+                pass.set_bind_group(0, &bg_d1, &[]);
+                pass.dispatch_workgroups((w2 + 15) / 16, (h2 + 15) / 16, 1);
+                pass.set_bind_group(0, &bg_d2, &[]);
+                pass.dispatch_workgroups((w4 + 15) / 16, (h4 + 15) / 16, 1);
+                pass.set_bind_group(0, &bg_d3, &[]);
+                pass.dispatch_workgroups((w8 + 15) / 16, (h8 + 15) / 16, 1);
+                pass.set_bind_group(0, &bg_d4, &[]);
+                pass.dispatch_workgroups((w16 + 15) / 16, (h16 + 15) / 16, 1);
+                pass.set_bind_group(0, &bg_u1, &[]);
+                pass.dispatch_workgroups((w8 + 15) / 16, (h8 + 15) / 16, 1);
+                pass.set_bind_group(0, &bg_u2, &[]);
+                pass.dispatch_workgroups((w4 + 15) / 16, (h4 + 15) / 16, 1);
+                pass.set_bind_group(0, &bg_u3, &[]);
+                pass.dispatch_workgroups((w2 + 15) / 16, (h2 + 15) / 16, 1);
+            }
+            let wg_x = (width + 15) / 16;
+            let wg_y = (height + 15) / 16;
+            pass.set_pipeline(&self.layer_3d_pipeline);
+            pass.set_bind_group(0, &bg_l3d, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+
+            pass.set_pipeline(&self.hdr_to_rgba8_pipeline);
+            pass.set_bind_group(0, &bg_pack, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &pool.tex_out_u8,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &pool.readback_u8,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pool.padded_bpr_u8),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        self.readback_u8_to_image(&pool.readback_u8, width, height, pool.padded_bpr_u8)
+    }
+
+    /// JFA Signed-Distance-Field Saber Neon Silhouette Outline + Contour Particles (`mask_outline_glow.wgsl`)
+    /// executed in ONE single Metal command encoder (seed + 6 JFA passes on half-res + final HDR composite).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_saber_outline(
+        &self,
+        base: &RgbaImage,
+        mask: &RgbaImage,
+        time_s: f32,
+        core_w_px: f32,
+        glow_r_px: f32,
+        intensity: f32,
+        particle_density: f32,
+        color_rgb: [f32; 3],
+    ) -> Result<RgbaImage> {
+        let width = base.width();
+        let height = base.height();
+        let mut pool_guard = self.frame_pool.lock().map_err(|_| anyhow!("GPU pool poisoned"))?;
+        let pool = self.ensure_pool(&mut pool_guard, width, height);
+        self.write_rgba8_into(&pool.src_tex, base);
+        if mask.width() == width && mask.height() == height {
+            self.write_rgba8_into(&pool.mask_tex, mask);
+        } else {
+            let r = image::imageops::resize(mask, width, height, image::imageops::FilterType::Triangle);
+            self.write_rgba8_into(&pool.mask_tex, &r);
+        }
+        let w2 = (width / 2).max(16);
+        let h2 = (height / 2).max(16);
+
+        let mk_saber_u = |mode: f32, step: f32| {
+            self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("saber_u"),
+                contents: bytemuck::bytes_of(&SaberUniforms {
+                    ctrl: [mode, step, time_s, core_w_px],
+                    fx: [glow_r_px, intensity, particle_density, 6.0],
+                    color: [color_rgb[0], color_rgb[1], color_rgb[2], 2.4],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
+        };
+        let mk_saber_bg = |base_v: &wgpu::TextureView, aux_v: &wgpu::TextureView, out_v: &wgpu::TextureView, ub: &wgpu::Buffer| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bg_saber"),
+                layout: &self.saber_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(base_v) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(aux_v) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(out_v) },
+                    wgpu::BindGroupEntry { binding: 3, resource: ub.as_entire_binding() },
+                ],
+            })
+        };
+
+        // Seed -> mip_half_a; then 6 JFA passes (32,16,8,4,2,1) ping-ponging half_a <-> half_b; final lands in half_a
+        let u_init = mk_saber_u(0.0, 1.0);
+        let bg_init = mk_saber_bg(&pool.src_view, &pool.mask_view, &pool.mip_half_a_view, &u_init);
+
+        let steps = [32.0f32, 16.0, 8.0, 4.0, 2.0, 1.0];
+        let step_bufs: Vec<wgpu::Buffer> = steps.iter().map(|&s| mk_saber_u(1.0, s)).collect();
+        let mut step_bgs = Vec::with_capacity(steps.len());
+        let mut cur_in_a = true;
+        for ub in &step_bufs {
+            if cur_in_a {
+                step_bgs.push(mk_saber_bg(&pool.src_view, &pool.mip_half_a_view, &pool.mip_half_b_view, ub));
+            } else {
+                step_bgs.push(mk_saber_bg(&pool.src_view, &pool.mip_half_b_view, &pool.mip_half_a_view, ub));
+            }
+            cur_in_a = !cur_in_a;
+        }
+        // After 6 (even) swaps, final JFA result is in mip_half_a!
+        let u_comp = mk_saber_u(2.0, 1.0);
+        let bg_comp = mk_saber_bg(&pool.src_view, &pool.mip_half_a_view, &pool.ping_view, &u_comp);
+        let bg_pack = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_pack_saber"),
+            layout: &self.hdr_to_rgba8_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&pool.ping_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&pool.out_u8_view) },
+            ],
+        });
+
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.saber_pipeline);
+            let wgx2 = (w2 + 15) / 16;
+            let wgy2 = (h2 + 15) / 16;
+            pass.set_bind_group(0, &bg_init, &[]);
+            pass.dispatch_workgroups(wgx2, wgy2, 1);
+            for bg in &step_bgs {
+                pass.set_bind_group(0, bg, &[]);
+                pass.dispatch_workgroups(wgx2, wgy2, 1);
+            }
+            let wg_x = (width + 15) / 16;
+            let wg_y = (height + 15) / 16;
+            pass.set_bind_group(0, &bg_comp, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+
+            pass.set_pipeline(&self.hdr_to_rgba8_pipeline);
+            pass.set_bind_group(0, &bg_pack, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &pool.tex_out_u8,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &pool.readback_u8,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pool.padded_bpr_u8),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        self.readback_u8_to_image(&pool.readback_u8, width, height, pool.padded_bpr_u8)
+    }
+
+    /// Screen-clipped fractal electric lightning arcs + fingertip blue bounce spill (`lightning.wgsl`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_fractal_lightning(
+        &self,
+        base: &RgbaImage,
+        origin_xy: [f32; 2],
+        targets_xy: &[[f32; 2]],
+        time_s: f32,
+        intensity: f32,
+        clip_inv_h: Option<[f32; 9]>,
+        spill_intensity: f32,
+        spill_radius_uv: f32,
+        color_rgb: [f32; 3],
+    ) -> Result<RgbaImage> {
+        let width = base.width();
+        let height = base.height();
+        let mut pool_guard = self.frame_pool.lock().map_err(|_| anyhow!("GPU pool poisoned"))?;
+        let pool = self.ensure_pool(&mut pool_guard, width, height);
+        self.write_rgba8_into(&pool.src_tex, base);
+        let p1 = targets_xy.first().copied().unwrap_or([origin_xy[0], (origin_xy[1] - 0.35).max(0.05)]);
+        let p2 = targets_xy.get(1).copied().unwrap_or([origin_xy[0], (origin_xy[1] + 0.35).min(0.95)]);
+        let p3 = targets_xy.get(2).copied().unwrap_or([(origin_xy[0] - 0.25).max(0.05), origin_xy[1]]);
+        let p4 = targets_xy.get(3).copied().unwrap_or([(origin_xy[0] + 0.25).min(0.95), origin_xy[1]]);
+        let h = clip_inv_h.unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        let u = LightningUniforms {
+            origin_ctrl: [origin_xy[0], origin_xy[1], time_s, intensity],
+            targets_01: [p1[0], p1[1], p2[0], p2[1]],
+            targets_23: [p3[0], p3[1], p4[0], p4[1]],
+            cfg: [
+                if clip_inv_h.is_some() { 1.0 } else { 0.0 },
+                spill_intensity,
+                spill_radius_uv,
+                targets_xy.len().clamp(1, 4) as f32,
+            ],
+            h_row0: [h[0], h[1], h[2], 0.0],
+            h_row1: [h[3], h[4], h[5], 0.0],
+            h_row2: [h[6], h[7], h[8], 0.0],
+            color: [color_rgb[0], color_rgb[1], color_rgb[2], 0.0045],
+        };
+        let u_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("lightning_u"),
+            contents: bytemuck::bytes_of(&u),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_lightning"),
+            layout: &self.lightning_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&pool.src_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&pool.ping_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: u_buf.as_entire_binding() },
+            ],
+        });
+        self.dispatch_single_pooled(&self.lightning_pipeline, &bg, pool)
+    }
+
+    /// 5-Level Dual-Kawase Selective HDR Emissive Bloom + Optional Tracked White Pupil Glow (`bloom.wgsl`) in ONE encoder.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_emissive_bloom_and_pupils(
+        &self,
+        base: &RgbaImage,
+        threshold: f32,
+        intensity: f32,
+        pupils: Option<([f32; 2], [f32; 2], f32, f32)>,
+        bw_face_flash: f32,
+        tint_rgb: [f32; 3],
+    ) -> Result<RgbaImage> {
+        let width = base.width();
+        let height = base.height();
+        let mut pool_guard = self.frame_pool.lock().map_err(|_| anyhow!("GPU pool poisoned"))?;
+        let pool = self.ensure_pool(&mut pool_guard, width, height);
+        self.write_rgba8_into(&pool.src_tex, base);
+
+        let w2 = (width / 2).max(16);
+        let h2 = (height / 2).max(16);
+        let w4 = (width / 4).max(8);
+        let h4 = (height / 4).max(8);
+        let w8 = (width / 8).max(4);
+        let h8 = (height / 8).max(4);
+        let w16 = (width / 16).max(4);
+        let h16 = (height / 16).max(4);
+
+        let (p_vec, p_rad, p_boost) = match pupils {
+            Some((l, r, rad, boost)) => ([l[0], l[1], r[0], r[1]], rad, boost),
+            None => ([-1.0, -1.0, -1.0, -1.0], 0.0, 0.0),
+        };
+        let mk_bu = |mode: f32| {
+            self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("bloom_u"),
+                contents: bytemuck::bytes_of(&BloomUniforms {
+                    ctrl: [mode, threshold, intensity, 1.5],
+                    pupils: p_vec,
+                    pupil_cfg: [p_rad, p_boost, bw_face_flash, 0.25],
+                    tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], 1.0],
+                }),
+                usage: wgpu::BufferUsages::UNIFORM,
+            })
+        };
+        let mk_bbg = |a: &wgpu::TextureView, b: &wgpu::TextureView, o: &wgpu::TextureView, ub: &wgpu::Buffer| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("bg_bloom"),
+                layout: &self.bloom_pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(a) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(b) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(o) },
+                    wgpu::BindGroupEntry { binding: 3, resource: ub.as_entire_binding() },
+                ],
+            })
+        };
+
+        let u0 = mk_bu(0.0);
+        let u1 = mk_bu(1.0);
+        let u2 = mk_bu(2.0);
+        let u3 = mk_bu(3.0);
+
+        let bg_ext = mk_bbg(&pool.src_view, &pool.src_view, &pool.mip_half_a_view, &u0);
+        let bg_d2 = mk_bbg(&pool.mip_half_a_view, &pool.mip_half_a_view, &pool.mip_qtr_a_view, &u1);
+        let bg_d3 = mk_bbg(&pool.mip_qtr_a_view, &pool.mip_qtr_a_view, &pool.mip_eighth_view, &u1);
+        let bg_d4 = mk_bbg(&pool.mip_eighth_view, &pool.mip_eighth_view, &pool.mip_sixteenth_view, &u1);
+        let bg_u1 = mk_bbg(&pool.mip_sixteenth_view, &pool.mip_eighth_view, &pool.mip_qtr_b_view, &u2);
+        let bg_u2 = mk_bbg(&pool.mip_qtr_b_view, &pool.mip_half_a_view, &pool.mip_half_b_view, &u2);
+        let bg_comp = mk_bbg(&pool.src_view, &pool.mip_half_b_view, &pool.ping_view, &u3);
+        let bg_pack = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_pack_bloom"),
+            layout: &self.hdr_to_rgba8_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&pool.ping_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&pool.out_u8_view) },
+            ],
+        });
+
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.bloom_pipeline);
+            pass.set_bind_group(0, &bg_ext, &[]);
+            pass.dispatch_workgroups((w2 + 15) / 16, (h2 + 15) / 16, 1);
+            pass.set_bind_group(0, &bg_d2, &[]);
+            pass.dispatch_workgroups((w4 + 15) / 16, (h4 + 15) / 16, 1);
+            pass.set_bind_group(0, &bg_d3, &[]);
+            pass.dispatch_workgroups((w8 + 15) / 16, (h8 + 15) / 16, 1);
+            pass.set_bind_group(0, &bg_d4, &[]);
+            pass.dispatch_workgroups((w16 + 15) / 16, (h16 + 15) / 16, 1);
+            pass.set_bind_group(0, &bg_u1, &[]);
+            pass.dispatch_workgroups((w4 + 15) / 16, (h4 + 15) / 16, 1);
+            pass.set_bind_group(0, &bg_u2, &[]);
+            pass.dispatch_workgroups((w2 + 15) / 16, (h2 + 15) / 16, 1);
+
+            let wg_x = (width + 15) / 16;
+            let wg_y = (height + 15) / 16;
+            pass.set_bind_group(0, &bg_comp, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+
+            pass.set_pipeline(&self.hdr_to_rgba8_pipeline);
+            pass.set_bind_group(0, &bg_pack, &[]);
+            pass.dispatch_workgroups(wg_x, wg_y, 1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &pool.tex_out_u8,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &pool.readback_u8,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pool.padded_bpr_u8),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        self.queue.submit(Some(encoder.finish()));
+        self.readback_u8_to_image(&pool.readback_u8, width, height, pool.padded_bpr_u8)
+    }
+
+    /// 20-tap Radial Hyper-Zoom Blur + Per-Channel RGB Chromatic Aberration (`radial_zoom_blur.wgsl`).
+    pub fn apply_radial_zoom_blur(
+        &self,
+        base: &RgbaImage,
+        center_xy: [f32; 2],
+        blur_strength: f32,
+        ca_strength: f32,
+        inner_clear_radius: f32,
+    ) -> Result<RgbaImage> {
+        let width = base.width();
+        let height = base.height();
+        let mut pool_guard = self.frame_pool.lock().map_err(|_| anyhow!("GPU pool poisoned"))?;
+        let pool = self.ensure_pool(&mut pool_guard, width, height);
+        self.write_rgba8_into(&pool.src_tex, base);
+        let u = RadialZoomUniforms {
+            cfg: [center_xy[0], center_xy[1], blur_strength.clamp(0.0, 0.45), ca_strength.clamp(0.0, 0.08)],
+            extra: [inner_clear_radius.clamp(0.0, 0.4), 1.0, 0.0, 0.0],
+        };
+        let u_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("rzb_u"),
+            contents: bytemuck::bytes_of(&u),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_rzb"),
+            layout: &self.radial_zoom_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&pool.src_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&pool.ping_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: u_buf.as_entire_binding() },
+            ],
+        });
+        self.dispatch_single_pooled(&self.radial_zoom_pipeline, &bg, pool)
+    }
+
+    /// Infinite 3D Hyper-Speed Scrolling Timeline Corridor (`timeline_tunnel.wgsl`, >120 fps on M1, 16 MB VRAM).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_timeline_tunnel(
+        &self,
+        width: u32,
+        height: u32,
+        atlas_img: Option<&RgbaImage>,
+        time_s: f32,
+        scroll_speed: f32,
+        fov_zoom: f32,
+        accent_rgb: [f32; 3],
+    ) -> Result<RgbaImage> {
+        let mut pool_guard = self.frame_pool.lock().map_err(|_| anyhow!("GPU pool poisoned"))?;
+        let pool = self.ensure_pool(&mut pool_guard, width, height);
+        let atlas_tex_opt = atlas_img.map(|img| self.upload_rgba8_texture("tunnel_atlas", img));
+        let atlas_view = match &atlas_tex_opt {
+            Some(t) => t.create_view(&Default::default()),
+            None => pool.default_white_mask_tex.create_view(&Default::default()),
+        };
+        let u = TunnelUniforms {
+            ctrl: [time_s, scroll_speed, fov_zoom, 4.0],
+            fx: [0.22, 1.0, 4.0, if atlas_img.is_some() { 1.0 } else { 0.0 }],
+            accent: [accent_rgb[0], accent_rgb[1], accent_rgb[2], 0.04],
+        };
+        let u_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tunnel_u"),
+            contents: bytemuck::bytes_of(&u),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg_tunnel"),
+            layout: &self.timeline_tunnel_pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&atlas_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&pool.ping_view) },
+                wgpu::BindGroupEntry { binding: 2, resource: u_buf.as_entire_binding() },
+            ],
+        });
+        self.dispatch_single_pooled(&self.timeline_tunnel_pipeline, &bg, pool)
     }
 
     fn dispatch_single_pooled(

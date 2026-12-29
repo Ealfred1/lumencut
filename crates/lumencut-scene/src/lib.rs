@@ -3,6 +3,7 @@ pub mod crdt;
 pub mod ir;
 pub mod otio;
 pub mod rag;
+pub mod smoothing;
 pub mod style_blueprint;
 pub mod templates;
 
@@ -14,6 +15,10 @@ pub use rag::{
     default_rag_db_path, embed_blueprint_features, get_blueprint_by_id, open_rag_db,
     search_blueprints, upsert_blueprint, BlueprintAudioProfile, BlueprintCaptionGrammar,
     BlueprintColorDna, BlueprintSearchHit, BlueprintShot, ViralEditBlueprint,
+};
+pub use smoothing::{
+    compute_plane_inv_homography_3x3, invert_3x3, smooth_track_points_2d, OneEuroFilter1D,
+    OneEuroFilter2D,
 };
 pub use style_blueprint::StyleBlueprint;
 pub use templates::{builtin_templates, instantiate_motion_template, MotionTemplateInfo};
@@ -117,5 +122,45 @@ mod tests {
         let hits2 = search_blueprints(&tmp, "moody netflix commercial fintech dialogue", Some(4), Some(85.0), 3).unwrap();
         assert_eq!(hits2[0].blueprint.blueprint_id, "bp_netflix_story_ad_60");
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn one_euro_filter_rejects_high_frequency_jitter_and_preserves_step() {
+        let mut pts = Vec::new();
+        for i in 0..60 {
+            let base = if i < 30 { 0.25 } else { 0.75 };
+            let jitter = if i % 2 == 0 { 0.04 } else { -0.04 };
+            pts.push([base + jitter, 0.5 + jitter]);
+        }
+        let sm = smooth_track_points_2d(&pts, 30.0, 1.0, 0.05);
+        // Steady-state oscillation in [10..28] must be heavily damped (>50% jitter reduction)
+        let raw_var: f32 = pts[10..28].windows(2).map(|w| (w[1][0] - w[0][0]).abs()).sum::<f32>();
+        let sm_var: f32 = sm[10..28].windows(2).map(|w| (w[1][0] - w[0][0]).abs()).sum::<f32>();
+        assert!(sm_var < raw_var * 0.45, "One-Euro must damp jitter: sm={sm_var} vs raw={raw_var}");
+        assert!((sm[59][0] - 0.75).abs() < 0.05, "One-Euro must converge to step target: {}", sm[59][0]);
+    }
+
+    #[test]
+    fn plane_3d_inv_homography_maps_center_and_tilts_predictably() {
+        let inv_h = compute_plane_inv_homography_3x3(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 50.0, 16.0 / 9.0);
+        // Screen center (0.5, 0.5) must map back to card UV (0.5, 0.5)
+        let w = inv_h[6] * 0.5 + inv_h[7] * 0.5 + inv_h[8];
+        let u = (inv_h[0] * 0.5 + inv_h[1] * 0.5 + inv_h[2]) / w;
+        let v = (inv_h[3] * 0.5 + inv_h[4] * 0.5 + inv_h[5]) / w;
+        assert!((u - 0.5).abs() < 1e-3 && (v - 0.5).abs() < 1e-3, "Center UV mismatch: ({u}, {v})");
+
+        let tilted = compute_plane_inv_homography_3x3(0.0, 0.0, 0.2, 42.0, -15.0, 5.0, 0.6, 0.5, 50.0, 16.0 / 9.0);
+        assert!(tilted[6].abs() > 1e-3 || tilted[7].abs() > 1e-3, "Perspective tilt must produce non-zero projective terms");
+    }
+
+    #[test]
+    fn layer_3d_transform_keyframe_interpolation_is_smooth() {
+        let mut t3d = Layer3DTransform::default();
+        t3d.keyframes = vec![
+            Transform3DKeyframe { time_s: 0.0, x: -0.8, y: 0.0, z: 0.2, rx_deg: 25.0, ry_deg: 0.0, rz_deg: 0.0, sx: 0.5, sy: 0.5, opacity: 0.0 },
+            Transform3DKeyframe { time_s: 1.0, x: 0.2, y: 0.1, z: 0.0, rx_deg: 5.0, ry_deg: 0.0, rz_deg: 0.0, sx: 0.7, sy: 0.7, opacity: 1.0 },
+        ];
+        let mid = t3d.sample(0.5);
+        assert!((mid.x - (-0.3)).abs() < 1e-3 && (mid.opacity - 0.5).abs() < 1e-3);
     }
 }
