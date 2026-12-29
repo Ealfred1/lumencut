@@ -17,10 +17,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from extract_blueprint import extract_edit_blueprint, upsert_blueprint_sqlite
 
 NICHE_SEARCHES = [
-    ("automotive_phonk", "ytsearch22:bmw m4 phonk car edit shorts"),
-    ("moody_commercial", "ytsearch22:cinematic commercial dark moody film edit shorts"),
-    ("product_3d_reveal", "ytsearch22:3d product commercial reveal edit shorts"),
-    ("talking_head_hooks", "ytsearch22:viral talking head editing captions hook shorts"),
+    ("automotive_phonk", "ytsearch30:bmw m4 phonk car edit #shorts"),
+    ("moody_commercial", "ytsearch35:cinematic dark moody commercial film edit #shorts"),
+    ("product_3d_reveal", "ytsearch30:3d product commercial reveal animation #shorts"),
+    ("talking_head_hooks", "ytsearch35:alex hormozi style captions talking head #shorts"),
+    ("talking_head_hooks", "ytsearch25:viral video editing hook retention #shorts"),
+    ("moody_commercial", "ytsearch25:netflix style cinematic color grading edit #shorts"),
 ]
 
 
@@ -49,7 +51,7 @@ def harvest_50(out_db: Path, target_count: int = 52) -> dict:
         for niche, query in NICHE_SEARCHES:
             if ingested >= target_count:
                 break
-            per_niche[niche] = 0
+            per_niche.setdefault(niche, 0)
             # Fetch candidate URLs + titles quickly via yt-dlp flat playlist
             flat = subprocess.run(
                 ["yt-dlp", "--flat-playlist", "--dump-json", query],
@@ -62,7 +64,7 @@ def harvest_50(out_db: Path, target_count: int = 52) -> dict:
                 try:
                     info = json.loads(line)
                     dur = info.get("duration") or 0
-                    if dur and dur > 65:
+                    if dur and dur > 75:
                         continue
                     url = info.get("url") or info.get("webpage_url") or f"https://www.youtube.com/watch?v={info.get('id','')}"
                     if not url.startswith("http"):
@@ -71,7 +73,7 @@ def harvest_50(out_db: Path, target_count: int = 52) -> dict:
                 except Exception:
                     pass
 
-            niche_cap = (target_count // len(NICHE_SEARCHES)) + 2
+            niche_cap = 16
             for url, title in candidates:
                 if ingested >= target_count or per_niche[niche] >= niche_cap:
                     break
@@ -81,8 +83,9 @@ def harvest_50(out_db: Path, target_count: int = 52) -> dict:
                     subprocess.run(
                         [
                             "yt-dlp", "--no-playlist", "--quiet",
-                            "-f", "mp4[height<=480]/best[height<=480][ext=mp4]/worst[ext=mp4]/best",
-                            "--max-filesize", "18M",
+                            "-f", "best[height<=480][acodec!=none][vcodec!=none]/bestvideo[height<=480]+bestaudio/best",
+                            "--merge-output-format", "mp4",
+                            "--max-filesize", "20M",
                             "-o", str(vid_path),
                             url,
                         ],
