@@ -883,6 +883,11 @@ impl McpServer {
                     "bus_dialogue"
                 };
                 if let Some(track) = proj.timeline.tracks.iter_mut().find(|t| t.kind == target_kind) {
+                    if target_kind == TrackKind::Video && track.items.is_empty() && asset.width >= 64 && asset.height >= 64 {
+                        proj.width = asset.width;
+                        proj.height = asset.height;
+                        proj.fps = fps;
+                    }
                     let start_s = args
                         .get("timeline_start_s")
                         .and_then(|v| v.as_f64())
